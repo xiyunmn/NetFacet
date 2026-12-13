@@ -24,9 +24,37 @@ pub fn log(message: &str) {
         eprintln!("{message}");
     }
 }
+#[derive(Default)]
 struct Control {
     stop: Arc<AtomicBool>,
     phase: AtomicU32,
+    failed_worker: OnceLock<&'static str>,
+}
+
+impl Control {
+    // Called from the existing pipe accept loop, including its bounded idle waits.
+    fn stopping(&self, finished: Option<&'static str>) -> bool {
+        if self.stop.load(Ordering::Acquire) {
+            return true;
+        }
+        let Some(worker) = finished else {
+            return false;
+        };
+        if !self.stop.swap(true, Ordering::AcqRel) {
+            self.phase.store(2, Ordering::Release);
+            let _ = self.failed_worker.set(worker);
+            log(&format!("Critical worker exited unexpectedly: {worker}"));
+        }
+        true
+    }
+
+    fn exit_code(&self, result: Result<()>) -> u32 {
+        if self.failed_worker.get().is_some() {
+            ERROR_PROCESS_ABORTED.0
+        } else {
+            result.err().map_or(0, |e| e.code().0 as u32)
+        }
+    }
 }
 unsafe extern "system" fn control(
     code: u32,
@@ -37,8 +65,8 @@ unsafe extern "system" fn control(
     let state = unsafe { &*context.cast::<Control>() };
     match code {
         SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => {
-            state.phase.store(2, Ordering::Release);
             state.stop.store(true, Ordering::Release);
+            state.phase.store(2, Ordering::Release);
             0
         }
         SERVICE_CONTROL_INTERROGATE => 0,
@@ -87,10 +115,7 @@ fn data_directory() -> Result<()> {
     Ok(())
 }
 unsafe extern "system" fn entry(_argc: u32, _argv: *mut PWSTR) {
-    let state = Box::new(Control {
-        stop: Arc::new(AtomicBool::new(false)),
-        phase: AtomicU32::new(0),
-    });
+    let state = Box::<Control>::default();
     let pointer = Box::into_raw(state);
     let name = wide("NetFacetService");
     let handle = match unsafe {
@@ -146,10 +171,13 @@ unsafe extern "system" fn entry(_argc: u32, _argv: *mut PWSTR) {
         data_directory()?;
         security::allow_interactive_identity_query()?;
         let mut server = crate::pipe::Server::new(app)?;
-        let mut runtime = crate::runtime::Runtime::start(unsafe { &*pointer }.stop.clone())?;
-        unsafe { &*pointer }.phase.store(1, Ordering::Release);
-        let result = server.run(runtime.shared.clone());
-        unsafe { &*pointer }.phase.store(2, Ordering::Release);
+        let control = unsafe { &*pointer };
+        let mut runtime = crate::runtime::Runtime::start(control.stop.clone())?;
+        control.phase.store(1, Ordering::Release);
+        let result = server.run(runtime.shared.clone(), || {
+            control.stopping(runtime.finished_worker())
+        });
+        control.phase.store(2, Ordering::Release);
         runtime.shutdown();
         result
     })();
@@ -163,7 +191,7 @@ unsafe extern "system" fn entry(_argc: u32, _argv: *mut PWSTR) {
         dwServiceType: SERVICE_WIN32_OWN_PROCESS,
         dwCurrentState: SERVICE_STOPPED,
         dwControlsAccepted: 0,
-        dwWin32ExitCode: result.err().map_or(0, |e| e.code().0 as u32),
+        dwWin32ExitCode: unsafe { &*pointer }.exit_code(result),
         dwServiceSpecificExitCode: 0,
         dwCheckPoint: 0,
         dwWaitHint: 0,
@@ -185,4 +213,30 @@ pub fn dispatch() -> Result<()> {
         SERVICE_TABLE_ENTRYW::default(),
     ];
     unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worker_loss_stops_the_service_and_preserves_the_first_failure() {
+        let state = Control::default();
+        state.phase.store(1, Ordering::Release);
+        assert!(!state.stopping(None));
+        assert!(state.stopping(Some("sampler")));
+        assert!(state.stop.load(Ordering::Acquire));
+        assert_eq!(state.phase.load(Ordering::Acquire), 2);
+        assert!(state.stopping(Some("aggregator")));
+        assert_eq!(state.failed_worker.get().copied(), Some("sampler"));
+        assert_eq!(state.exit_code(Ok(())), ERROR_PROCESS_ABORTED.0);
+    }
+
+    #[test]
+    fn normal_shutdown_does_not_report_worker_loss() {
+        let state = Control::default();
+        state.stop.store(true, Ordering::Release);
+        assert!(state.stopping(Some("storage writer")));
+        assert_eq!(state.exit_code(Ok(())), 0);
+    }
 }

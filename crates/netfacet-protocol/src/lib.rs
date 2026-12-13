@@ -8,6 +8,7 @@ pub mod proxy_catalog;
 pub mod query;
 pub mod rules;
 pub mod settings;
+pub mod validation;
 
 pub use live::*;
 pub use query::*;

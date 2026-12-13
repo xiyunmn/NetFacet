@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 
 use netfacet_protocol::*;
+use netfacet_protocol::validation::error as api_err;
 
 #[derive(Debug, Clone)]
 struct MockArtifact {
@@ -38,6 +39,8 @@ pub struct MockBackend {
     jobs: HashMap<u64, JobStatus>,
     artifacts: HashMap<String, MockArtifact>,
     uploads: HashMap<String, MockUpload>,
+    history_pages: HashMap<String, (HistoryQuery, HistoryResult)>,
+    next_history_id: u64,
     next_id: Id,
     next_seq: u64,
     next_job_id: u64,
@@ -525,6 +528,8 @@ impl MockBackend {
             jobs: HashMap::new(),
             artifacts: HashMap::new(),
             uploads: HashMap::new(),
+            history_pages: HashMap::new(),
+            next_history_id: 1,
             next_id: 1000,
             next_seq: 100,
             next_job_id: 10,
@@ -532,36 +537,29 @@ impl MockBackend {
     }
 
     pub fn handle(&mut self, msg: ClientMessage) -> ServerMessage {
-        if msg.protocol_version != PROTOCOL_VERSION {
-            return ServerMessage::Response {
-                protocol_version: PROTOCOL_VERSION,
-                request_id: msg.request_id,
-                outcome: Outcome::Error(api_err(
-                    ErrorCode::UnsupportedVersion,
-                    "Unsupported protocol version.",
-                )),
-            };
-        }
-        let outcome = match self.dispatch(msg.request) {
+        let request_id = msg.request_id;
+        let outcome = match self.handle_request(msg) {
             Ok(reply) => Outcome::Ok(reply),
             Err(err) => Outcome::Error(err),
         };
         ServerMessage::Response {
             protocol_version: PROTOCOL_VERSION,
-            request_id: msg.request_id,
+            request_id,
             outcome,
         }
     }
 
-    fn require_admin(&self) -> Result<(), ApiError> {
-        if self.manage_machine {
-            Ok(())
-        } else {
-            Err(api_err(
+    fn handle_request(&mut self, msg: ClientMessage) -> Result<Reply, ApiError> {
+        validation::validate_envelope(&msg)?;
+        validation::validate_request(&msg.request)?;
+        if !self.manage_machine && validation::requires_admin(&msg.request) {
+            return Err(api_err(
                 ErrorCode::PermissionDenied,
                 "Administrator elevation is required for this change.",
-            ))
+            ));
         }
+        validation::validate_boundary(&msg.request)?;
+        self.dispatch(msg.request)
     }
 
     fn validate_networks(&self, scope: Scope, sel: &NetworkSelection) -> Result<(), ApiError> {
@@ -620,7 +618,12 @@ impl MockBackend {
     fn dispatch(&mut self, req: Request) -> Result<Reply, ApiError> {
         let now_ms = 1_796_890_000_000;
         match req {
-            Request::PaginationRelease { .. } => Ok(Reply::Ack),
+            Request::PaginationRelease { target } => {
+                if let PaginationTarget::History { query_id } = target {
+                    self.history_pages.remove(&query_id);
+                }
+                Ok(Reply::Ack)
+            }
             Request::Hello { .. } => Ok(Reply::Hello(Hello {
                 protocol_version: PROTOCOL_VERSION,
                 service_version: format!("{}-mock", env!("CARGO_PKG_VERSION")),
@@ -811,18 +814,26 @@ impl MockBackend {
                     next_cursor: None,
                 }))
             }
-            Request::HistoryQuery(q) => {
+            Request::HistoryQuery(mut q) => {
                 self.validate_networks(q.traffic.scope, &q.traffic.networks)?;
+                if let Some(cursor) = q.page.cursor.take() {
+                    let (id, offset) = cursor.rsplit_once(':')
+                        .and_then(|(id, index)| Some((id, index.parse::<usize>().ok()?)))
+                        .ok_or_else(|| api_err(ErrorCode::InvalidArgument, "Invalid history cursor."))?;
+                    let (_, snapshot) = self.history_pages.get(id)
+                        .filter(|(query, _)| query == &q)
+                        .ok_or_else(|| api_err(ErrorCode::QueryExpired, "History query expired or changed."))?;
+                    let mut result = snapshot.clone();
+                    slice_history(&mut result, offset, q.page.limit)?;
+                    if result.page.next_cursor.is_none() {
+                        self.history_pages.remove(id);
+                    }
+                    return Ok(Reply::History(result));
+                }
                 if q.source != DataSource::Captured && q.traffic.scope != Scope::App {
                     return Err(api_err(
                         ErrorCode::UnsupportedSourceForScope,
                         "SRUM data is only available for application scope.",
-                    ));
-                }
-                if matches!(q.traffic.scope, Scope::Physical | Scope::Virtual) && !q.traffic.app_ids.is_empty() {
-                    return Err(api_err(
-                        ErrorCode::InvalidArgument,
-                        "Physical/virtual scopes do not accept app_ids.",
                     ));
                 }
                 let srum_bytes = if q.source == DataSource::Captured {
@@ -836,8 +847,10 @@ impl MockBackend {
                     tx: cap_bytes.tx + srum_bytes.tx,
                 };
                 let srum_flags = if srum_bytes.total() > 0 { quality_flags::SRUM_COARSE } else { 0 };
-                Ok(Reply::History(HistoryResult {
-                    query_id: "hist-mock-1".into(),
+                let query_id = format!("hist-mock-{}", self.next_history_id);
+                self.next_history_id += 1;
+                let mut result = HistoryResult {
+                    query_id: query_id.clone(),
                     rule_revision: self.rule_revision,
                     time_zone: self.settings.history_time_zone.clone(),
                     effective_windows: vec![q.range],
@@ -868,7 +881,7 @@ impl MockBackend {
                         requested_ms: (q.range.end_ms - q.range.start_ms).max(0) as u64,
                     },
                     page: Page {
-                        snapshot_id: "hist-page-1".into(),
+                        snapshot_id: query_id.clone(),
                         as_of_ms: now_ms,
                         rows: vec![
                             HistoryRow {
@@ -909,7 +922,16 @@ impl MockBackend {
                         ],
                         next_cursor: None,
                     },
-                }))
+                };
+                if result.page.rows.len() > usize::from(q.page.limit) {
+                    if self.history_pages.len() >= 2 {
+                        return Err(api_err(ErrorCode::Busy, "Two history snapshots are active."));
+                    }
+                    let limit = q.page.limit;
+                    self.history_pages.insert(query_id, (q, result.clone()));
+                    slice_history(&mut result, 0, limit)?;
+                }
+                Ok(Reply::History(result))
             }
             Request::HistoryExport { query_id, columns } => {
                 let job_id = self.next_job_id;
@@ -947,6 +969,13 @@ impl MockBackend {
             }
             Request::ConnectionsLive(q) => {
                 let mut rows = self.connections.clone();
+                if let NetworkSelection::Selected { ids, include_unknown } = &q.networks {
+                    rows.retain(|r| {
+                        r.adapter_id.is_some_and(|id| ids.contains(&id))
+                            || r.profile_id.is_some_and(|id| ids.contains(&id))
+                            || (*include_unknown && r.adapter_id.is_none() && r.profile_id.is_none())
+                    });
+                }
                 if !q.app_ids.is_empty() {
                     rows.retain(|r| r.app_id.is_some_and(|id| q.app_ids.contains(&id)));
                 }
@@ -956,18 +985,19 @@ impl MockBackend {
                 if !q.states.is_empty() {
                     rows.retain(|r| q.states.contains(&r.state));
                 }
-                if !q.search.trim().is_empty() {
-                    let kw = q.search.trim().to_ascii_lowercase();
+                if !q.search.is_empty() {
+                    let kw = q.search.to_lowercase();
                     rows.retain(|r| {
                         format!(
-                            "{}:{} {}:{} {}",
+                            "{}:{} {}:{} {} {}",
                             r.local.address,
                             r.local.port,
                             r.remote.address,
                             r.remote.port,
+                            r.process.map(|p| p.pid.to_string()).unwrap_or_default(),
                             r.host_label.as_deref().unwrap_or("")
                         )
-                        .to_ascii_lowercase()
+                        .to_lowercase()
                         .contains(&kw)
                     });
                 }
@@ -1087,7 +1117,6 @@ impl MockBackend {
                 }))
             }
             Request::RulesUpsert { id, draft, expected_revision } => {
-                self.require_admin()?;
                 if expected_revision != self.rule_revision {
                     return Err(api_err(ErrorCode::Conflict, "Rule revision mismatch."));
                 }
@@ -1117,7 +1146,6 @@ impl MockBackend {
                 }))
             }
             Request::RulesDelete { ids, expected_revision } => {
-                self.require_admin()?;
                 if expected_revision != self.rule_revision {
                     return Err(api_err(ErrorCode::Conflict, "Rule revision mismatch."));
                 }
@@ -1132,7 +1160,6 @@ impl MockBackend {
                 }))
             }
             Request::RulesPatchApps { app_ids, patch, expected_revision } => {
-                self.require_admin()?;
                 if expected_revision != self.rule_revision {
                     return Err(api_err(ErrorCode::Conflict, "Rule revision mismatch."));
                 }
@@ -1185,7 +1212,6 @@ impl MockBackend {
                 },
             })),
             Request::FirewallUpsert { id, spec, expected_revision } => {
-                self.require_admin()?;
                 if expected_revision != self.firewall_revision {
                     return Err(api_err(ErrorCode::Conflict, "Firewall revision mismatch."));
                 }
@@ -1224,7 +1250,6 @@ impl MockBackend {
                 }))
             }
             Request::FirewallDelete { ids, expected_revision } => {
-                self.require_admin()?;
                 if expected_revision != self.firewall_revision {
                     return Err(api_err(ErrorCode::Conflict, "Firewall revision mismatch."));
                 }
@@ -1236,7 +1261,6 @@ impl MockBackend {
                 }))
             }
             Request::FirewallSetEnabled { ids, enabled, expected_revision } => {
-                self.require_admin()?;
                 if expected_revision != self.firewall_revision {
                     return Err(api_err(ErrorCode::Conflict, "Firewall revision mismatch."));
                 }
@@ -1257,7 +1281,6 @@ impl MockBackend {
                 }))
             }
             Request::FirewallSetManagement { enabled, expected_revision } => {
-                self.require_admin()?;
                 if expected_revision != self.firewall_revision {
                     return Err(api_err(ErrorCode::Conflict, "Firewall revision mismatch."));
                 }
@@ -1269,7 +1292,6 @@ impl MockBackend {
                 }))
             }
             Request::FirewallDisableAll { expected_revision } => {
-                self.require_admin()?;
                 if expected_revision != self.firewall_revision {
                     return Err(api_err(ErrorCode::Conflict, "Firewall revision mismatch."));
                 }
@@ -1284,7 +1306,6 @@ impl MockBackend {
                 }))
             }
             Request::FirewallDeleteAll { expected_revision } => {
-                self.require_admin()?;
                 if expected_revision != self.firewall_revision {
                     return Err(api_err(ErrorCode::Conflict, "Firewall revision mismatch."));
                 }
@@ -1318,7 +1339,6 @@ impl MockBackend {
                 }))
             }
             Request::DevicesScan(scan) => {
-                self.require_admin()?;
                 let valid_adapter = self.networks.iter().any(|n| {
                     n.id == scan.adapter_id
                         && n.connected
@@ -1378,7 +1398,6 @@ impl MockBackend {
                 }))
             }
             Request::DevicesUpdate { id, label, watched } => {
-                self.require_admin()?;
                 let dev = self
                     .devices
                     .iter_mut()
@@ -1389,12 +1408,10 @@ impl MockBackend {
                 Ok(Reply::Ack)
             }
             Request::DevicesRemove { ids } => {
-                self.require_admin()?;
                 self.devices.retain(|d| !ids.contains(&d.id));
                 Ok(Reply::Ack)
             }
             Request::DevicesMerge { keep_id, remove_ids } => {
-                self.require_admin()?;
                 if remove_ids.contains(&keep_id) || remove_ids.is_empty() {
                     return Err(api_err(ErrorCode::InvalidArgument, "Invalid merge target."));
                 }
@@ -1468,7 +1485,6 @@ impl MockBackend {
             }
             Request::SettingsGet => Ok(Reply::Settings(self.settings.clone())),
             Request::SettingsUpdate { section, expected_revision } => {
-                self.require_admin()?;
                 if expected_revision != self.settings_revision {
                     return Err(api_err(ErrorCode::Conflict, "Settings revision mismatch."));
                 }
@@ -1484,7 +1500,6 @@ impl MockBackend {
                 Ok(Reply::Settings(self.settings.clone()))
             }
             Request::SettingsReset { domain, expected_revision } => {
-                self.require_admin()?;
                 if expected_revision != self.settings_revision {
                     return Err(api_err(ErrorCode::Conflict, "Settings revision mismatch."));
                 }
@@ -1507,11 +1522,9 @@ impl MockBackend {
                 Ok(Reply::Settings(self.settings.clone()))
             }
             Request::SettingsRetryStorage => {
-                self.require_admin()?;
                 Ok(Reply::Ack)
             }
             Request::SrumImport => {
-                self.require_admin()?;
                 let job_id = self.next_job_id;
                 self.next_job_id += 1;
                 self.srum_status = SrumStatus {
@@ -1646,7 +1659,6 @@ impl MockBackend {
                 }))
             }
             Request::StorageBackup => {
-                self.require_admin()?;
                 let job_id = self.next_job_id;
                 self.next_job_id += 1;
                 let artifact_id = format!("art-backup-{job_id}");
@@ -1675,7 +1687,6 @@ impl MockBackend {
                 }))
             }
             Request::StorageRestoreBegin { size_bytes } => {
-                self.require_admin()?;
                 self.next_id += 1;
                 let upload_id = format!("up-{}", self.next_id);
                 self.uploads.insert(
@@ -1695,7 +1706,6 @@ impl MockBackend {
                 offset,
                 data,
             } => {
-                self.require_admin()?;
                 let up = self
                     .uploads
                     .get_mut(&upload_id)
@@ -1710,7 +1720,6 @@ impl MockBackend {
                 }))
             }
             Request::StorageRestoreCommit { upload_id } => {
-                self.require_admin()?;
                 let up = self
                     .uploads
                     .remove(&upload_id)
@@ -1905,13 +1914,16 @@ impl MockBackend {
     }
 }
 
-fn api_err(code: ErrorCode, message: &str) -> ApiError {
-    ApiError {
-        code,
-        message: message.into(),
-        native_code: None,
-        related_job_id: None,
+fn slice_history(result: &mut HistoryResult, offset: usize, limit: u16) -> Result<(), ApiError> {
+    let limit = usize::from(limit);
+    let rows = &result.page.rows;
+    if offset > rows.len() || !offset.is_multiple_of(limit) {
+        return Err(api_err(ErrorCode::InvalidArgument, "Invalid history offset."));
     }
+    let end = (offset + limit).min(rows.len());
+    result.page.next_cursor = (end < rows.len()).then(|| format!("{}:{end}", result.query_id));
+    result.page.rows = rows[offset..end].to_vec();
+    Ok(())
 }
 
 #[cfg(test)]

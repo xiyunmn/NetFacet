@@ -1,28 +1,34 @@
 use crate::{
-    connections::local_tcp::LocalTcp,
     etw,
     framing::error,
-    interfaces, live, proxy,
-    storage::{Batch, Seed, Storage},
-    win::*,
+    interfaces, live,
+    storage::{Seed, Storage},
+    win::now_ms,
 };
-use netfacet_core::{
-    aggregate::{Aggregator, CounterSample, LocalLeg, TrafficEvent},
-    identity::ProcessIdentity,
-    ring::{AppNetworkAmount, LiveRing},
-    rules::{RuleSet, excludes_from_app_net},
-    store::*,
-};
+use netfacet_core::{identity::ProcessIdentity, ring::LiveRing, rules::RuleSet};
 use netfacet_protocol::*;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     sync::{
         Arc, Mutex, RwLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc::{self, Receiver},
     },
     time::{Duration, Instant},
 };
+
+mod aggregation;
+mod capture;
+mod diagnostics;
+mod maintenance;
+mod management;
+mod persistence;
+mod publication;
+mod sampling;
+mod supervision;
+
+use maintenance::Maintenance;
+pub(crate) use management::firewall_observe_apply;
+use persistence::AggregateSeed;
 
 #[derive(Default)]
 pub struct Data {
@@ -40,7 +46,7 @@ pub struct Data {
     pub connection_snapshot: Option<Arc<crate::connections::ConnectionSnapshot>>,
 }
 pub struct Shared {
-    pub epoch: RwLock<String>,
+    maintenance: Maintenance,
     pub jobs: Mutex<crate::jobs::JobManager>,
     pub srum_status: Mutex<SrumStatus>,
     pub artifacts: Result<crate::artifacts::ArtifactStore, ApiError>,
@@ -49,10 +55,6 @@ pub struct Shared {
     firewall_operations: Mutex<()>,
     pub backup_active: Arc<AtomicBool>,
     pub connection_tracker: Mutex<crate::connections::ConnectionTracker>,
-    pub maintenance: AtomicBool,
-    pub database_gate: RwLock<()>,
-    pub sampler_paused: AtomicBool,
-    pub aggregate_paused: AtomicBool,
     pub stop: Arc<AtomicBool>,
     pub ring: Mutex<LiveRing>,
     pub rules: RwLock<RuleSet>,
@@ -68,7 +70,6 @@ pub struct Shared {
     pub events_per_second: Mutex<f64>,
     started: Instant,
     pub next_subscription: AtomicU64,
-    process_changes: ProcessRefreshQueue,
     pages: Mutex<HashMap<String, MemoryPage>>,
 }
 enum PageRows {
@@ -89,98 +90,8 @@ impl Shared {
     pub fn artifacts(&self) -> Result<&crate::artifacts::ArtifactStore, ApiError> {
         self.artifacts.as_ref().map_err(Clone::clone)
     }
-    pub fn firewall(&self) -> Result<&crate::firewall::FirewallWorker, ApiError> {
-        self.firewall.as_ref().map_err(Clone::clone)
-    }
-    pub fn firewall_operation(
-        &self,
-        _: &std::sync::RwLockReadGuard<'_, ()>,
-    ) -> std::sync::MutexGuard<'_, ()> {
-        self.firewall_operations.lock().unwrap()
-    }
-    pub fn epoch(&self) -> String {
-        self.epoch.read().unwrap().clone()
-    }
     pub fn uptime(&self) -> u64 {
         self.started.elapsed().as_millis() as u64
-    }
-    pub fn component(&self, name: &str, state: ComponentState, detail: Option<String>) {
-        let mut items = self.component_status.lock().unwrap();
-        if let Some(old) = items.get(name) {
-            if old.state == state && old.last_error == detail {
-                return;
-            }
-        }
-        if let Some(e) = &detail {
-            crate::service::log(&format!("{name}: {e}"));
-        }
-        items.insert(
-            name.into(),
-            ComponentStatus {
-                name: name.into(),
-                state,
-                last_error: detail,
-            },
-        );
-    }
-    pub fn components(&self) -> Vec<ComponentStatus> {
-        let mut values: Vec<_> = self
-            .component_status
-            .lock()
-            .unwrap()
-            .values()
-            .cloned()
-            .collect();
-        let state = self.storage.status.lock().unwrap();
-        values.push(ComponentStatus {
-            name: "storage".into(),
-            state: if state.failed.is_some() {
-                ComponentState::Failed
-            } else {
-                ComponentState::Running
-            },
-            last_error: state.failed.as_ref().map(|e| e.message.clone()),
-        });
-        values.sort_by(|a, b| a.name.cmp(&b.name));
-        values
-    }
-    pub fn diagnostics(&self) -> Diagnostics {
-        let ring = self.ring.lock().unwrap();
-        let os = self.os_metrics.lock().unwrap();
-        let store = self.storage.status.lock().unwrap().clone();
-        let dropped = self.metrics.queue_dropped.load(Ordering::Relaxed);
-        Diagnostics {
-            now_ms: now_ms(),
-            service_epoch: self.epoch(),
-            uptime_ms: self.uptime(),
-            components: self.components(),
-            etw_events_per_sec: *self.events_per_second.lock().unwrap(),
-            etw_events_lost: os.events_lost,
-            etw_realtime_buffers_lost: os.realtime_buffers_lost,
-            etw_log_buffers_lost: os.log_buffers_lost,
-            user_queue_dropped_events: dropped,
-            dropped_events: os.events_lost + dropped,
-            decode_errors: self.metrics.decode_errors.load(Ordering::Relaxed),
-            queue_depth: self.metrics.depth.load(Ordering::Relaxed) as u32,
-            queue_high_water: self.metrics.high_water.load(Ordering::Relaxed) as u32,
-            max_consumer_lag_ms: self.lag.load(Ordering::Relaxed),
-            etw_buffer_count: os.buffers,
-            etw_free_buffers: os.free,
-            sample_interval_ms: self.settings.read().unwrap().collection.sample_interval_ms,
-            ring_points: ring.len() as u32,
-            nominal_ring_capacity: ring.nominal_capacity() as u32,
-            retained_from_ms: ring.retained_from_ms(),
-            ring_bytes: ring.bytes() as u64,
-            ring_evictions: ring.evictions(),
-            subscriber_count: self.subscribers.lock().unwrap().len() as u32,
-            ipc_dropped_frames: self.ipc_dropped.load(Ordering::Relaxed),
-            storage_pending_bytes: store.pending_bytes,
-            last_commit_ms: store.last_commit,
-            wal_bytes: std::fs::metadata("C:\\ProgramData\\NetFacet\\data.db-wal")
-                .map(|m| m.len())
-                .unwrap_or(0),
-            storage_gaps: store.gaps,
-        }
     }
     pub fn validate_networks(&self, filter: &TrafficFilter) -> Result<(), ApiError> {
         if let NetworkSelection::Selected { ids, .. } = &filter.networks {
@@ -201,155 +112,6 @@ impl Shared {
                     }
                 }
             }
-        }
-        Ok(())
-    }
-    pub fn check_epoch(&self, expected: &str) -> Result<(), ApiError> {
-        if *self.epoch.read().unwrap() != expected {
-            return Err(error(ErrorCode::Cancelled, "Database epoch changed"));
-        }
-        Ok(())
-    }
-    pub fn enter_job<'a>(
-        &'a self,
-        expected: &str,
-        context: &crate::jobs::JobContext,
-    ) -> Result<std::sync::RwLockReadGuard<'a, ()>, ApiError> {
-        let gate = self.database_gate.read().unwrap();
-        context.check_cancelled()?;
-        self.check_epoch(expected)?;
-        if self.maintenance.load(Ordering::Acquire) {
-            return Err(error(
-                ErrorCode::Cancelled,
-                "Job superseded by database restore",
-            ));
-        }
-        Ok(gate)
-    }
-    pub fn publish_settings(&self, expected: &str, snapshot: SettingsSnapshot) {
-        let epoch = self.epoch.read().unwrap();
-        let mut settings = self.settings.write().unwrap();
-        if *epoch == expected && snapshot.revision >= settings.revision {
-            *settings = snapshot;
-        }
-    }
-    pub fn publish_rules(&self, expected: &str, mut snapshot: RuleSet) {
-        let epoch = self.epoch.read().unwrap();
-        // Same lock order as registration. Reapply identities captured while the DB replied.
-        let data = self.data.read().unwrap();
-        let mut rules = self.rules.write().unwrap();
-        if *epoch != expected || snapshot.revision() < rules.revision() {
-            return;
-        }
-        snapshot.register_apps(data.apps.values().cloned());
-        let revision = snapshot.revision();
-        *rules = snapshot;
-        drop(rules);
-        drop(data);
-        for subscriber in self.subscribers.lock().unwrap().values() {
-            subscriber.lock().unwrap().invalidate(revision);
-        }
-    }
-    pub fn update_rules(&self, expected: &str) -> Result<(), ApiError> {
-        let (tx, rx) = mpsc::sync_channel(1);
-        self.storage
-            .commands
-            .try_send(crate::storage::Command::Rules(tx))
-            .map_err(|_| error(ErrorCode::Busy, "Rules queue full"))?;
-        let rules = rx
-            .recv_timeout(Duration::from_secs(10))
-            .map_err(|_| error(ErrorCode::Busy, "Rule snapshot deadline"))??;
-        self.publish_rules(expected, rules);
-        Ok(())
-    }
-    pub fn restore(
-        &self,
-        prepared: crate::artifacts::PreparedRestore,
-        context: &crate::jobs::JobContext,
-    ) -> Result<(), ApiError> {
-        {
-            let checked = Store::open_query_file_with_budget(
-                prepared.path(),
-                Instant::now() + Duration::from_secs(10),
-                context.cancellation_flag(),
-            )
-            .map_err(|e| e.api_error())?;
-            let settings = crate::storage::settings(&checked).map_err(|e| e.api_error())?;
-            for section in [
-                SettingsSection::Collection(settings.collection),
-                SettingsSection::Storage(settings.storage),
-                SettingsSection::Limits(settings.limits),
-                SettingsSection::Discovery(settings.discovery),
-                SettingsSection::Notifications(settings.notifications),
-            ] {
-                crate::notifications::validate_settings(&section)?;
-            }
-            crate::timezone::Zone::named(checked.history_time_zone()).map_err(|_| {
-                error(
-                    ErrorCode::InvalidArgument,
-                    "Restore history time zone is not installed on this machine",
-                )
-            })?;
-        }
-        if self.maintenance.swap(true, Ordering::AcqRel) {
-            return Err(error(ErrorCode::Busy, "Another restore is active"));
-        }
-        struct Resume<'a>(&'a AtomicBool);
-        impl Drop for Resume<'_> {
-            fn drop(&mut self) {
-                self.0.store(false, Ordering::Release);
-            }
-        }
-        let _resume = Resume(&self.maintenance);
-        let deadline = Instant::now() + Duration::from_secs(15);
-        while !self.sampler_paused.load(Ordering::Acquire)
-            || !self.aggregate_paused.load(Ordering::Acquire)
-        {
-            context.check_cancelled()?;
-            if self.stop.load(Ordering::Acquire) || Instant::now() >= deadline {
-                return Err(error(
-                    ErrorCode::Busy,
-                    "Collectors could not quiesce for restore",
-                ));
-            }
-            std::thread::park_timeout(Duration::from_millis(10));
-        }
-        let _gate = self.database_gate.write().unwrap();
-        context.seal_commit()?;
-        let (reply, rx) = mpsc::sync_channel(1);
-        self.storage
-            .commands
-            .try_send(crate::storage::Command::Restore { prepared, reply })
-            .map_err(|_| error(ErrorCode::Busy, "Restore writer queue full"))?;
-        // Once the replacement is accepted, keep capture quiesced until the writer confirms
-        // its real outcome. A reply timeout must never resume the old pipeline during a swap.
-        rx.recv().map_err(|_| {
-            error(
-                ErrorCode::StorageUnavailable,
-                "Restore writer disconnected during replacement",
-            )
-        })??;
-        let old_epoch = self.epoch();
-        let mut epoch = self.epoch.write().unwrap();
-        *epoch = format!("{}-{}-restore", old_epoch, now_ms());
-        self.jobs.lock().unwrap().cancel_epoch(&old_epoch);
-        if let Some(seed) = self.storage.recovered.lock().unwrap().as_ref() {
-            *self.rules.write().unwrap() = seed.rules.clone();
-            *self.settings.write().unwrap() = seed.settings.clone();
-            *self.data.write().unwrap() = Data {
-                apps: seed.apps.iter().cloned().map(|a| (a.id, a)).collect(),
-                networks: seed.networks.iter().cloned().map(|n| (n.id, n)).collect(),
-                ..Data::default()
-            };
-        }
-        drop(epoch);
-        self.pages.lock().unwrap().clear();
-        *self.connection_tracker.lock().unwrap() = Default::default();
-        let interval = self.settings.read().unwrap().collection.sample_interval_ms;
-        *self.ring.lock().unwrap() = LiveRing::new(interval).expect("validated interval");
-        let revision = self.rules.read().unwrap().revision();
-        for sub in self.subscribers.lock().unwrap().values() {
-            sub.lock().unwrap().invalidate(revision);
         }
         Ok(())
     }
@@ -854,233 +616,6 @@ fn memory_page<T: Clone>(p: &MemoryPage, rows: &[T], offset: usize, limit: u16) 
     }
 }
 
-struct Evidence {
-    at_ms: i64,
-    process_refresh_started: Option<Instant>,
-    interfaces: Option<interfaces::Snapshot>,
-    endpoints: proxy::EndpointSnapshot,
-    endpoint_table: Option<crate::connections::EndpointTable>,
-    processes: Vec<ProcessIdentity>,
-    apps: Vec<AppIdentity>,
-}
-
-struct ProcessRefreshQueue {
-    sender: mpsc::SyncSender<()>,
-    pending: Mutex<HashSet<u32>>,
-    capacity: usize,
-}
-
-impl ProcessRefreshQueue {
-    fn new(capacity: usize) -> (Self, Receiver<()>) {
-        let (sender, receiver) = mpsc::sync_channel(1);
-        (
-            Self {
-                sender,
-                pending: Mutex::new(HashSet::new()),
-                capacity,
-            },
-            receiver,
-        )
-    }
-
-    fn request(&self, pid: u32) -> Result<(), mpsc::TrySendError<u32>> {
-        let mut pending = self.pending.lock().unwrap();
-        if pending.contains(&pid) {
-            return Ok(());
-        }
-        if pending.len() >= self.capacity {
-            return Err(mpsc::TrySendError::Full(pid));
-        }
-        // A single wakeup covers all changes until the sampler takes the batch.
-        if pending.is_empty() && self.sender.try_send(()).is_err() {
-            return Err(mpsc::TrySendError::Disconnected(pid));
-        }
-        pending.insert(pid);
-        Ok(())
-    }
-
-    fn take(&self, receiver: &Receiver<()>) -> HashSet<u32> {
-        let mut pending = self.pending.lock().unwrap();
-        // The periodic tick may have occurred before recv_timeout took the wakeup.
-        let _ = receiver.try_recv();
-        std::mem::take(&mut *pending)
-    }
-}
-
-fn apply_process_snapshot(
-    index: &mut HashMap<u32, Vec<ProcessIdentity>>,
-    agg: &mut Aggregator,
-    processes: &mut [ProcessIdentity],
-) {
-    for process in processes.iter_mut() {
-        // The sampler can publish a snapshot taken before an exit already seen by ETW.
-        if process.end_ms.is_none() {
-            process.end_ms = index
-                .get(&process.key.pid)
-                .and_then(|rows| rows.iter().find(|old| old.key == process.key))
-                .and_then(|old| old.end_ms);
-        }
-        agg.processes.insert(process.clone());
-    }
-    index.clear();
-    for process in processes {
-        index
-            .entry(process.key.pid)
-            .or_default()
-            .push(process.clone());
-    }
-}
-
-struct InterfaceCapture {
-    enabled: bool,
-    boundary: i64,
-    coverage_at: i64,
-    last_sample: Option<i64>,
-    ready: bool,
-    adapters: HashSet<Id>,
-}
-impl InterfaceCapture {
-    fn new(enabled: bool, at: i64) -> Self {
-        Self {
-            enabled,
-            boundary: at,
-            coverage_at: at,
-            last_sample: None,
-            ready: false,
-            adapters: HashSet::new(),
-        }
-    }
-    fn unavailable(&mut self, at: i64, state: CoverageState, coverage: &mut Vec<Coverage>) {
-        if at > self.coverage_at {
-            for id in &self.adapters {
-                coverage.push(Coverage {
-                    source: CoverageSource::Interface,
-                    adapter_id: Some(*id),
-                    range: TimeRange {
-                        start_ms: self.coverage_at,
-                        end_ms: at,
-                    },
-                    state,
-                    quality_flags: if state == CoverageState::Disabled {
-                        0
-                    } else {
-                        quality_flags::SOURCE_GAP
-                    },
-                    continue_previous: self.coverage_at > self.boundary,
-                });
-            }
-            self.coverage_at = at;
-        }
-    }
-    fn transition(
-        &mut self,
-        enabled: bool,
-        at: i64,
-        agg: &mut Aggregator,
-        coverage: &mut Vec<Coverage>,
-    ) {
-        if enabled == self.enabled {
-            return;
-        }
-        self.unavailable(
-            at,
-            if self.enabled {
-                CoverageState::Failed
-            } else {
-                CoverageState::Disabled
-            },
-            coverage,
-        );
-        agg.reset_counters();
-        self.enabled = enabled;
-        self.boundary = at;
-        self.last_sample = None;
-        self.ready = false;
-    }
-    fn sample(
-        &mut self,
-        snapshot: &interfaces::Snapshot,
-        hours: &[netfacet_core::history::HistoryHour],
-        now: i64,
-        agg: &mut Aggregator,
-        coverage: &mut Vec<Coverage>,
-    ) {
-        self.adapters
-            .extend(snapshot.adapters.iter().map(|a| a.network.id));
-        if !self.enabled || snapshot.at_ms < self.boundary {
-            return;
-        }
-        let hour = hours.iter().find(|h| h.contains(snapshot.at_ms));
-        let gap = self
-            .last_sample
-            .is_some_and(|at| snapshot.at_ms - at > 2500 || snapshot.at_ms <= at);
-        if gap || hour.is_none() || now.saturating_sub(snapshot.at_ms) > 2500 {
-            self.unavailable(snapshot.at_ms.max(now), CoverageState::Failed, coverage);
-            agg.reset_counters();
-            self.ready = false;
-            self.last_sample = None;
-            if hour.is_none() || now.saturating_sub(snapshot.at_ms) > 2500 {
-                return;
-            }
-        }
-        let hour = hour.expect("validated hour");
-        let mut complete_sample = false;
-        for a in &snapshot.adapters {
-            let NetworkIdentity::Adapter { class, .. } = a.network.identity else {
-                continue;
-            };
-            if let Some(c) = agg.counter(
-                CounterSample {
-                    ts_ms: snapshot.at_ms,
-                    adapter_id: a.network.id,
-                    profile_id: a.profile.as_ref().map(|p| p.id),
-                    luid: a.luid,
-                    class,
-                    octets: a.octets,
-                    discontinuous: false,
-                    boundary_uncertain: false,
-                },
-                hour,
-            ) {
-                complete_sample = true;
-                coverage.push(c);
-            }
-        }
-        self.ready = complete_sample;
-        self.last_sample = Some(snapshot.at_ms);
-        self.coverage_at = self.coverage_at.max(snapshot.at_ms);
-    }
-}
-
-fn refresh_hours(
-    hours: &mut Vec<netfacet_core::history::HistoryHour>,
-    at: i64,
-    load: impl FnOnce() -> windows::core::Result<Vec<netfacet_core::history::HistoryHour>>,
-) -> windows::core::Result<&netfacet_core::history::HistoryHour> {
-    let locate = |rows: &[netfacet_core::history::HistoryHour]| {
-        let index = rows.partition_point(|hour| hour.range.end_ms <= at);
-        rows.get(index).filter(|hour| hour.contains(at)).map(|_| index)
-    };
-    if let Some(index) = locate(hours) {
-        return Ok(&hours[index]);
-    }
-    let fresh = load()?;
-    let index = locate(&fresh).ok_or_else(crate::security::denied)?;
-    *hours = fresh;
-    Ok(&hours[index])
-}
-
-#[derive(Default)]
-struct ProducerDrain {
-    sampler_done: bool,
-    etw_done: bool,
-    events_empty: bool,
-}
-impl ProducerDrain {
-    fn complete(&self) -> bool {
-        self.sampler_done && self.etw_done && self.events_empty
-    }
-}
 pub struct Runtime {
     pub shared: Arc<Shared>,
     aggregate: Option<std::thread::JoinHandle<()>>,
@@ -1098,6 +633,7 @@ impl Runtime {
         let initial = ready
             .recv_timeout(Duration::from_secs(10))
             .map_err(|_| crate::security::denied())?;
+        let initialized = initial.is_ok();
         let seed = match initial {
             Ok(s) => s,
             Err(e) => {
@@ -1123,10 +659,9 @@ impl Runtime {
             }
         };
         crate::timezone::Zone::named(&seed.settings.history_time_zone)?;
-        let (process_changes, process_change_rx) = ProcessRefreshQueue::new(4096);
         let started = storage.started;
         let shared = Arc::new(Shared {
-            epoch: RwLock::new(format!("{}-{}", std::process::id(), now_ms())),
+            maintenance: Maintenance::new(format!("{}-{}", std::process::id(), now_ms())),
             jobs: Mutex::new(
                 crate::jobs::JobManager::new(4, 16).map_err(|_| crate::security::denied())?,
             ),
@@ -1147,10 +682,6 @@ impl Runtime {
             firewall_operations: Mutex::new(()),
             backup_active: Arc::new(AtomicBool::new(false)),
             connection_tracker: Mutex::new(Default::default()),
-            maintenance: AtomicBool::new(false),
-            database_gate: RwLock::new(()),
-            sampler_paused: AtomicBool::new(false),
-            aggregate_paused: AtomicBool::new(false),
             stop,
             ring: Mutex::new(
                 LiveRing::new(seed.settings.collection.sample_interval_ms)
@@ -1173,7 +704,6 @@ impl Runtime {
             events_per_second: Mutex::new(0.0),
             started,
             next_subscription: AtomicU64::new(1),
-            process_changes,
             pages: Mutex::new(HashMap::new()),
         });
         shared.component("dns", ComponentState::Disabled, None);
@@ -1197,56 +727,21 @@ impl Runtime {
             );
         }
         shared.component("devices", ComponentState::Disabled, None);
-        let (evidence_tx, evidence_rx) = mpsc::sync_channel(2);
+        let (sampler_queues, aggregate_queues) = sampling::queues();
         let coordinator_shared = shared.clone();
-        let coordinator = std::thread::spawn(move || management_loop(coordinator_shared));
+        let coordinator = std::thread::spawn(move || management::run(coordinator_shared));
         let s = shared.clone();
-        let sampler = std::thread::spawn(move || sample_loop(s, evidence_tx, process_change_rx));
+        let sampler = std::thread::spawn(move || sampling::run(s, sampler_queues));
         let s = shared.clone();
         let aggregate = std::thread::spawn(move || {
-            let mut initial = AggregateSeed {
+            let initial = AggregateSeed {
+                initialized,
                 usage: seed.usage,
                 hosts: seed.hosts,
                 process_usage: seed.process_usage,
                 sequence: seed.sequence,
             };
-            loop {
-                let zone = match crate::timezone::Zone::named(
-                    &s.settings.read().unwrap().history_time_zone,
-                ) {
-                    Ok(z) => z,
-                    Err(e) => {
-                        s.component("timezone", ComponentState::Failed, Some(e.to_string()));
-                        break;
-                    }
-                };
-                initial = aggregate_loop(
-                    s.clone(),
-                    &evidence_rx,
-                    initial.usage,
-                    initial.hosts,
-                    initial.process_usage,
-                    initial.sequence,
-                    zone,
-                );
-                s.aggregate_paused.store(true, Ordering::Release);
-                while s.maintenance.load(Ordering::Acquire) && !s.stop.load(Ordering::Acquire) {
-                    std::thread::park_timeout(Duration::from_millis(10));
-                }
-                if s.stop.load(Ordering::Acquire) {
-                    break;
-                }
-                if let Some(seed) = s.storage.recovered.lock().unwrap().take() {
-                    initial = AggregateSeed {
-                        usage: seed.usage,
-                        hosts: seed.hosts,
-                        process_usage: seed.process_usage,
-                        sequence: seed.sequence,
-                    };
-                    // Restore published identities before releasing database_gate.
-                }
-                s.aggregate_paused.store(false, Ordering::Release);
-            }
+            aggregation::run(s, aggregate_queues, initial);
         });
         Ok(Self {
             shared,
@@ -1299,1675 +794,20 @@ impl Drop for Runtime {
     }
 }
 
-pub(crate) fn firewall_observe_apply(
-    shared: &Shared,
-    intents: Vec<netfacet_core::management::FirewallIntent>,
-    apply: bool,
-    pending_only: bool,
-) -> Result<Vec<crate::firewall::FirewallResult>, ApiError> {
-    firewall_observe_apply_with(intents, apply, pending_only, |intents, write| {
-        let worker = shared.firewall()?;
-        let response = if write {
-            worker.submit_apply(intents)?
-        } else {
-            worker.submit_inspect(intents)?
-        };
-        // Do not release the operation barrier on timeout while COM may still mutate the OS.
-        response.recv().map_err(|_| {
-            error(
-                ErrorCode::OsError,
-                "Firewall worker disconnected; OS outcome unknown",
-            )
-        })?
-    })
-}
-fn firewall_observe_apply_with(
-    intents: Vec<netfacet_core::management::FirewallIntent>,
-    apply: bool,
-    pending_only: bool,
-    mut perform: impl FnMut(
-        Vec<netfacet_core::management::FirewallIntent>,
-        bool,
-    ) -> Result<Vec<crate::firewall::FirewallResult>, ApiError>,
-) -> Result<Vec<crate::firewall::FirewallResult>, ApiError> {
-    let pending: Vec<_> = intents
-        .iter()
-        .filter(|i| !pending_only || i.state == SyncState::Pending)
-        .cloned()
-        .collect();
-    let mut results = perform(intents, false)?;
-    if apply && !pending.is_empty() {
-        // Inspect before recovery; never replay applied/drifted/failed intentions automatically.
-        let applied = perform(pending, true)?;
-        for result in applied {
-            if let Some(old) = results.iter_mut().find(|r| r.intent.id == result.intent.id) {
-                *old = result;
-            }
-        }
-    }
-    Ok(results)
-}
-fn management_loop(shared: Arc<Shared>) {
-    // Reconcile only this database's intents. Restore suspends management and deliberately
-    // does not run this startup path again; the user must explicitly enable it afterward.
-    let startup = (|| -> Result<(), ApiError> {
-        let _gate = shared.database_gate.read().unwrap();
-        let _operation = shared.firewall_operation(&_gate);
-        let (reply, rx) = mpsc::sync_channel(1);
-        shared
-            .storage
-            .commands
-            .try_send(crate::storage::Command::FirewallPrepare {
-                request: Request::FirewallList {
-                    page: PageRequest {
-                        limit: 500,
-                        cursor: None,
-                    },
-                },
-                control: Default::default(),
-                reply,
-            })
-            .map_err(|_| error(ErrorCode::Busy, "Startup firewall preparation queue full"))?;
-        let (_, intents, apply) = rx
-            .recv_timeout(Duration::from_secs(10))
-            .map_err(|_| error(ErrorCode::Busy, "Startup firewall preparation deadline"))??;
-        let results = firewall_observe_apply(&shared, intents, apply, true)?;
-        let detail = results.iter().find_map(|r| r.error.clone());
-        let (reply, rx) = mpsc::sync_channel(1);
-        shared
-            .storage
-            .commands
-            .try_send(crate::storage::Command::FirewallResults { results, reply })
-            .map_err(|_| error(ErrorCode::Busy, "Startup firewall result queue full"))?;
-        rx.recv_timeout(Duration::from_secs(10))
-            .map_err(|_| error(ErrorCode::Busy, "Startup firewall persistence deadline"))??;
-        shared.component(
-            "firewall",
-            if detail.is_some() {
-                ComponentState::Failed
-            } else {
-                ComponentState::Running
-            },
-            detail,
-        );
-        Ok(())
-    })();
-    if let Err(e) = startup {
-        shared.component("firewall", ComponentState::Failed, Some(e.message));
-    }
-    let mut next_scan = Instant::now();
-    let mut previous = DiscoverySettings::default();
-    while !shared.stop.load(Ordering::Acquire) {
-        shared.cleanup_pages();
-        shared.jobs.lock().unwrap().cleanup_expired();
-        if let Ok(artifacts) = &shared.artifacts {
-            artifacts.cleanup_expired();
-        }
-        let settings = shared.settings.read().unwrap().discovery.clone();
-        if settings != previous {
-            next_scan = Instant::now();
-            previous = settings.clone();
-        }
-        if !settings.enabled {
-            shared.component("devices", ComponentState::Disabled, None);
-        } else if Instant::now() >= next_scan && !shared.maintenance.load(Ordering::Acquire) {
-            let ids: Vec<_> = shared
-                .data
-                .read()
-                .unwrap()
-                .adapters
-                .iter()
-                .filter(|a| a.network.connected)
-                .map(|a| a.network.id)
-                .collect();
-            for adapter_id in ids {
-                if let Err(e) = crate::dispatch::execute(
-                    &shared,
-                    0,
-                    Request::DevicesScan(DeviceScan {
-                        adapter_id,
-                        ipv4_cidr: None,
-                    }),
-                    &Permissions {
-                        read: true,
-                        manage_machine: true,
-                    },
-                    Default::default(),
-                ) {
-                    if e.code != ErrorCode::Busy {
-                        shared.component("devices", ComponentState::Failed, Some(e.message));
-                    }
-                }
-            }
-            next_scan = Instant::now()
-                + Duration::from_secs(u64::from(settings.scan_interval_minutes) * 60);
-        }
-        std::thread::park_timeout(Duration::from_millis(200));
-    }
-}
-
-fn sample_network_identity(
-    shared: &Shared,
-    counters_enabled: bool,
-    sample: impl FnOnce() -> windows::core::Result<interfaces::Snapshot>,
-) -> interfaces::Snapshot {
-    match sample() {
-        Ok(v) => {
-            shared.component(
-                "interfaces",
-                if counters_enabled {
-                    ComponentState::Running
-                } else {
-                    ComponentState::Disabled
-                },
-                None,
-            );
-            shared.component("network_identity", ComponentState::Running, None);
-            v
-        }
-        Err(e) => {
-            let detail = Some(format!("Interface snapshot failed: {}", e.code().0));
-            shared.component("network_identity", ComponentState::Failed, detail.clone());
-            shared.component(
-                "interfaces",
-                if counters_enabled {
-                    ComponentState::Failed
-                } else {
-                    ComponentState::Disabled
-                },
-                detail,
-            );
-            interfaces::Snapshot::default()
-        }
-    }
-}
-fn sample_loop(
-    shared: Arc<Shared>,
-    sender: mpsc::SyncSender<Evidence>,
-    process_changes: Receiver<()>,
-) {
-    let mut table = crate::processes::ProcessTable::default();
-    let mut persisted = HashMap::<ProcessKey, Option<i64>>::new();
-    let mut dns_setting = None;
-    let mut last_sampler_tick = Instant::now();
-    let mut next_tick = last_sampler_tick;
-    while !shared.stop.load(Ordering::Acquire) {
-        if shared.maintenance.load(Ordering::Acquire) {
-            shared.sampler_paused.store(true, Ordering::Release);
-            while shared.maintenance.load(Ordering::Acquire) && !shared.stop.load(Ordering::Acquire)
-            {
-                std::thread::park_timeout(Duration::from_millis(10));
-            }
-            table = crate::processes::ProcessTable::default();
-            persisted.clear();
-            next_tick = Instant::now();
-            shared.sampler_paused.store(false, Ordering::Release);
-            continue;
-        }
-        let started = Instant::now();
-        let changed = shared.process_changes.take(&process_changes);
-        let periodic = started >= next_tick;
-        let settings = shared.settings.read().unwrap().collection.clone();
-        if periodic {
-            next_tick = started + Duration::from_millis(settings.sample_interval_ms.min(1000) as u64);
-            for pid in changed {
-                table.observe(pid);
-            }
-        } else {
-            table.refresh_changed(now_ms(), &changed);
-        }
-        let now = now_ms();
-        if dns_setting != Some(settings.dns_enabled) {
-            dns_setting = Some(settings.dns_enabled);
-            if settings.dns_enabled {
-                match crate::dns::probe_dns_client() {
-                    Ok(report) => shared.component(
-                        "dns",
-                        if report.has_process_answers && report.has_ttl {
-                            ComponentState::Running
-                        } else {
-                            ComponentState::Unavailable
-                        },
-                        Some(report.detail),
-                    ),
-                    Err(e) => {
-                        shared.component("dns", ComponentState::Unavailable, Some(e.to_string()))
-                    }
-                }
-            } else {
-                shared.component("dns", ComponentState::Disabled, None);
-            }
-        }
-        if last_sampler_tick.elapsed() > Duration::from_secs(10) {
-            if shared
-                .storage
-                .commands
-                .try_send(crate::storage::Command::DeviceResume)
-                .is_err()
-            {
-                shared.component(
-                    "devices",
-                    ComponentState::Failed,
-                    Some("Device resume barrier queue full".into()),
-                );
-            }
-        }
-        last_sampler_tick = Instant::now();
-        let process_refresh_started = if !periodic {
-            None
-        } else if let Err(e) = table.refresh(now) {
-            shared.component(
-                "processes",
-                ComponentState::Failed,
-                Some(format!("Process snapshot failed: {}", e.code().0)),
-            );
-            None
-        } else {
-            shared.component("processes", ComponentState::Running, None);
-            Some(started)
-        };
-        let interfaces = if periodic {
-            sample_network_identity(&shared, settings.interfaces_enabled, interfaces::sample)
-        } else {
-            interfaces::Snapshot::default()
-        };
-        if let Some(e) = &interfaces.profile_error {
-            shared.component(
-                "network_profiles",
-                ComponentState::Unavailable,
-                Some(e.clone()),
-            );
-        } else if interfaces.at_ms > 0 {
-            shared.component("network_profiles", ComponentState::Running, None);
-        }
-        let registrations: Vec<_> = table
-            .processes
-            .values()
-            .filter(|p| persisted.get(&p.key).is_none_or(|end| *end != p.exit_ticks))
-            .map(|p| crate::storage::Register {
-                app: p.app.clone(),
-                relative: p.relative_exe.clone(),
-                process: ProcessIdentity {
-                    key: p.key,
-                    app_id: p.app.as_ref().filter(|a| a.id > 0).map(|a| a.id),
-                    start_ms: unix_ms(p.key.start_time_utc),
-                    end_ms: p.exit_ticks.map(unix_ms),
-                },
-            })
-            .collect();
-        let mut published = false;
-        let needs_storage = periodic || !registrations.is_empty();
-        let registration = if !needs_storage {
-            Ok(Ok((registrations, interfaces)))
-        } else {
-            let (tx, rx) = mpsc::sync_channel(1);
-            match shared.storage.commands.try_send(crate::storage::Command::Register {
-                processes: registrations,
-                networks: interfaces,
-                reply: tx,
-            }) {
-                Ok(()) => rx.recv_timeout(Duration::from_secs(5)),
-                Err(mpsc::TrySendError::Full(_)) => Ok(Err(error(
-                    ErrorCode::Busy, "Identity registration queue full",
-                ))),
-                Err(mpsc::TrySendError::Disconnected(_)) => Err(mpsc::RecvTimeoutError::Disconnected),
-            }
-        };
-        match registration {
-                Ok(Ok((registrations, interfaces))) => {
-                    if needs_storage {
-                        shared.component("identity_storage", ComponentState::Running, None);
-                    }
-                    let mut apps = Vec::new();
-                    for registered in registrations {
-                        if let Some(process) = table.processes.get_mut(&registered.process.key) {
-                            persisted.insert(registered.process.key, process.exit_ticks);
-                            process.app = registered.app.clone();
-                            process.relative_exe = registered.relative;
-                        }
-                        if let Some(app) = registered.app {
-                            apps.push(app);
-                        }
-                    }
-                    persisted.retain(|key, _| table.processes.contains_key(key));
-                    let endpoint_at = now_ms();
-                    let endpoint_ticks = (endpoint_at + 11_644_473_600_000) * 10_000;
-                    let rules = shared.rules.read().unwrap();
-                    let changed_flags: HashMap<_, _> = apps
-                        .iter()
-                        .map(|app| (app.id, rules.effective(app).flags))
-                        .collect();
-                    let owners: HashMap<_, _> = table
-                        .processes
-                        .values()
-                        .filter(|process| {
-                            process.key.start_time_utc <= endpoint_ticks && process.exit_ticks.is_none()
-                        })
-                        .map(|process| {
-                            let app_id = process.app.as_ref().filter(|app| app.id > 0).map(|app| app.id);
-                            let flags = app_id
-                                .map(|id| changed_flags.get(&id).copied().unwrap_or_else(|| rules.flags(id)))
-                                .unwrap_or_default();
-                            (process.key.pid, (process, app_id, flags))
-                        })
-                        .collect();
-                    drop(rules);
-                    let mut endpoint_owners = HashMap::new();
-                    let endpoint_table = match crate::connections::enumerate(
-                        |pid| {
-                            endpoint_owners
-                                .entry(pid)
-                                .or_insert_with(|| {
-                                    let Some(&(p, app_id, flags)) = owners.get(&pid) else {
-                                        return Default::default();
-                                    };
-                                    // The process census can precede endpoint enumeration.
-                                    // If that handle exited, the PID alone cannot bind this row.
-                                    if crate::security::process_times(p.handle.0).ok()
-                                        != Some((p.key.start_time_utc, None))
-                                    {
-                                        return Default::default();
-                                    }
-                                    crate::connections::EndpointOwner {
-                                        process: Some(p.key),
-                                        app_id,
-                                        proxy_core: flags.is_proxy_core,
-                                        capture_disabled: flags.disable_app_capture,
-                                    }
-                                })
-                                .clone()
-                        },
-                        endpoint_at,
-                    ) {
-                        Ok(table) => {
-                            shared.component("endpoints", ComponentState::Running, None);
-                            Some(table)
-                        }
-                        Err(e) => {
-                            shared.component(
-                                "endpoints",
-                                ComponentState::Failed,
-                                Some(e.to_string()),
-                            );
-                            None
-                        }
-                    };
-                    let addresses = interfaces.addresses();
-                    let endpoints = match &endpoint_table {
-                        Some(table) => table.proxy_snapshot(addresses),
-                        None => proxy::EndpointSnapshot {
-                            local_addresses: addresses,
-                            ..Default::default()
-                        },
-                    };
-                    let processes = table
-                        .processes
-                        .values()
-                        .map(|p| ProcessIdentity {
-                            key: p.key,
-                            app_id: p.app.as_ref().filter(|a| a.id > 0).map(|a| a.id),
-                            start_ms: unix_ms(p.key.start_time_utc),
-                            end_ms: p.exit_ticks.map(unix_ms),
-                        })
-                        .collect();
-                    if publish_evidence(
-                        &sender,
-                        Evidence {
-                            at_ms: now,
-                            process_refresh_started,
-                            interfaces: periodic.then_some(interfaces),
-                            endpoints,
-                            endpoint_table,
-                            processes,
-                            apps,
-                        },
-                        &shared.stop,
-                    )
-                    .is_err()
-                    {
-                        shared.component(
-                            "sampler_queue",
-                            ComponentState::Failed,
-                            Some(
-                                "Sampler evidence queue full; stale associations become unknown"
-                                    .into(),
-                            ),
-                        );
-                    } else if process_refresh_started.is_some() {
-                        shared.component("sampler_queue", ComponentState::Running, None);
-                    }
-                    published = true;
-                }
-                Ok(Err(e)) => {
-                    shared.component("identity_storage", ComponentState::Failed, Some(e.message))
-                }
-                Err(mpsc::RecvTimeoutError::Disconnected) => shared.component(
-                    "identity_storage",
-                    ComponentState::Failed,
-                    Some("Identity storage disconnected".into()),
-                ),
-                Err(mpsc::RecvTimeoutError::Timeout) => shared.component(
-                    "identity_storage",
-                    ComponentState::Failed,
-                    Some("Identity registration deadline exceeded".into()),
-                ),
-        }
-        if !published {
-            // Storage failures must never freeze old live PID lifecycles. Identities without a durable
-            // AppId remain anonymous; network/proxy evidence is withheld rather than reused stale.
-            let processes = table
-                .processes
-                .values()
-                .map(|p| ProcessIdentity {
-                    key: p.key,
-                    app_id: p.app.as_ref().filter(|a| a.id > 0).map(|a| a.id),
-                    start_ms: unix_ms(p.key.start_time_utc),
-                    end_ms: p.exit_ticks.map(unix_ms),
-                })
-                .collect();
-            if publish_evidence(
-                &sender,
-                Evidence {
-                    at_ms: now,
-                    process_refresh_started,
-                    interfaces: Some(interfaces::Snapshot::default()),
-                    endpoints: proxy::EndpointSnapshot::default(),
-                    endpoint_table: None,
-                    processes,
-                    apps: vec![],
-                },
-                &shared.stop,
-            )
-            .is_err()
-            {
-                shared.component("sampler_queue",ComponentState::Failed,Some("Lifecycle evidence queue full; event attribution requires a fresh snapshot".into()));
-            }
-        }
-        while Instant::now() < next_tick && !shared.stop.load(Ordering::Acquire) {
-            let wait = next_tick.saturating_duration_since(Instant::now());
-            match process_changes.recv_timeout(wait.min(Duration::from_millis(50))) {
-                Ok(()) => break,
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(_) => return,
-            }
-        }
-    }
-}
-
-fn publish_evidence<T>(
-    sender: &mpsc::SyncSender<T>,
-    sample: T,
-    stop: &AtomicBool,
-) -> Result<(), ()> {
-    match sender.try_send(sample) {
-        Ok(()) => Ok(()),
-        Err(mpsc::TrySendError::Full(sample)) if stop.load(Ordering::Acquire) => {
-            sender.send(sample).map_err(|_| ())
-        }
-        Err(_) => Err(()),
-    }
-}
-
-#[derive(Hash, PartialEq, Eq)]
-struct HostFactKey {
-    hour: i64,
-    app: Option<Id>,
-    adapter: Option<Id>,
-    profile: Option<Id>,
-    scope: Scope,
-    host: String,
-    ip: String,
-    evidence: u8,
-}
-impl From<&HostUsage> for HostFactKey {
-    fn from(h: &HostUsage) -> Self {
-        Self {
-            hour: h.hour_ms,
-            app: h.app_id,
-            adapter: h.adapter_id,
-            profile: h.profile_id,
-            scope: h.scope,
-            host: h.host.clone(),
-            ip: h.remote_ip.clone(),
-            evidence: h.evidence as u8,
-        }
-    }
-}
-struct AggregateSeed {
-    usage: Vec<UsageRow>,
-    hosts: Vec<HostUsage>,
-    process_usage: Vec<netfacet_core::detail::ProcessUsageRow>,
-    sequence: u64,
-}
-
-fn packet_process(
-    index: &HashMap<u32, Vec<ProcessIdentity>>,
-    snapshot_at: i64,
-    pid: u32,
-    ticks: i64,
-) -> Option<ProcessKey> {
-    let at = unix_ms(ticks);
-    if at > snapshot_at + 1500 {
-        return None;
-    }
-    let mut candidates = index
-        .get(&pid)?
-        .iter()
-        .filter(|p| ticks >= p.key.start_time_utc && p.end_ms.is_none_or(|end| at < end));
-    let process = candidates.next()?.key;
-    candidates.next().is_none().then_some(process)
-}
-
-fn aggregate_loop(
-    shared: Arc<Shared>,
-    evidence_rx: &Receiver<Evidence>,
-    initial: Vec<UsageRow>,
-    initial_hosts: Vec<HostUsage>,
-    initial_processes: Vec<netfacet_core::detail::ProcessUsageRow>,
-    mut sequence: u64,
-    zone: crate::timezone::Zone,
-) -> AggregateSeed {
-    let (event_tx, event_rx) = mpsc::sync_channel(etw::QUEUE_CAPACITY);
-    let mut session: Option<etw::Session> = None;
-    let mut session_os_base = etw::OsMetrics::default();
-    let mut attempted = false;
-    let mut agg = Aggregator::default();
-    let mut absolute: HashMap<UsageKey, UsageRow> =
-        initial.into_iter().map(|r| (r.key.clone(), r)).collect();
-    let mut absolute_hosts: HashMap<_, _> = initial_hosts
-        .into_iter()
-        .map(|r| (HostFactKey::from(&r), r))
-        .collect();
-    let host_bytes = |row: &HostUsage| row.host.len() + row.remote_ip.len();
-    let mut host_text_bytes = absolute_hosts.values().map(host_bytes).sum::<usize>();
-    let mut absolute_processes: HashMap<_, _> = initial_processes
-        .into_iter()
-        .map(|r| (r.key.clone(), r))
-        .collect();
-    let mut interfaces = interfaces::Snapshot::default();
-    let mut address_index = interfaces.address_index();
-    let mut endpoints = proxy::EndpointSnapshot::default();
-    let mut local_tcp = LocalTcp::default();
-    let mut hours = match zone.hours(now_ms()) {
-        Ok(h) => h,
-        Err(e) => {
-            shared.component("timezone", ComponentState::Failed, Some(e.to_string()));
-            return AggregateSeed {
-                usage: absolute.into_values().collect(),
-                hosts: absolute_hosts.into_values().collect(),
-                process_usage: absolute_processes.into_values().collect(),
-                sequence,
-            };
-        }
-    };
-    let mut frame_start = now_ms();
-    let mut last_frame = Instant::now();
-    let mut last_poll = Instant::now();
-    let mut last_commit = Instant::now();
-    let mut seq = 0;
-    let mut last_loss = 0;
-    let mut last_decode = 0;
-    let mut last_events = 0;
-    let mut last_connection_snapshot = Instant::now() - Duration::from_secs(1);
-    let mut health_at = frame_start;
-    let mut first_health_interval = true;
-    let mut coverage: Vec<Coverage> = Vec::new();
-    let mut ack: Option<Receiver<Result<i64, ApiError>>> = None;
-    let mut inflight: Option<Arc<UsageBatch>> = None;
-    let mut pending_gap: Option<i64> = None;
-    let mut stopping = false;
-    let mut final_submitted = false;
-    let mut final_acked = false;
-    let mut interval_flags = 0;
-    let mut etw_healthy = false;
-    let mut dirty = HashSet::new();
-    let mut name_cache = crate::dns::NameCache::default();
-    let mut ptr: Option<crate::dns::PtrResolver> = None;
-    let mut ptr_attempted = false;
-    let mut process_index = HashMap::<u32, Vec<ProcessIdentity>>::new();
-    let mut process_snapshot_at = 0;
-    let mut last_process_event_failure = None;
-    let mut activity = HashMap::<Id, i64>::new();
-    let mut initialized = shared.storage.status.lock().unwrap().failed.is_none();
-    let mut udp_flows = HashMap::<(ProcessKey, proxy::Socket, proxy::Socket), i64>::new();
-    let mut udp_overflow = false;
-    let mut capture = InterfaceCapture::new(
-        shared
-            .settings
-            .read()
-            .unwrap()
-            .collection
-            .interfaces_enabled,
-        frame_start,
-    );
-    capture.adapters.extend(
-        shared
-            .data
-            .read()
-            .unwrap()
-            .networks
-            .values()
-            .filter_map(|n| matches!(n.identity, NetworkIdentity::Adapter { .. }).then_some(n.id)),
-    );
-    let mut drain = ProducerDrain::default();
-    loop {
-        if let Some(seed) = shared.storage.recovered.lock().unwrap().take() {
-            sequence = sequence.max(seed.sequence);
-            if !initialized {
-                absolute = seed.usage.into_iter().map(|r| (r.key.clone(), r)).collect();
-                absolute_hosts = seed
-                    .hosts
-                    .into_iter()
-                    .map(|r| (HostFactKey::from(&r), r))
-                    .collect();
-                host_text_bytes = absolute_hosts.values().map(host_bytes).sum();
-                absolute_processes = seed
-                    .process_usage
-                    .into_iter()
-                    .map(|r| (r.key.clone(), r))
-                    .collect();
-                initialized = true;
-            }
-            let epoch = shared.epoch();
-            shared.publish_rules(&epoch, seed.rules);
-            shared.publish_settings(&epoch, seed.settings);
-            let mut data = shared.data.write().unwrap();
-            for app in seed.apps {
-                data.apps.insert(app.id, app);
-            }
-            for network in seed.networks {
-                data.networks.entry(network.id).or_insert(network);
-            }
-        }
-        let settings = shared.settings.read().unwrap().collection.clone();
-        let clock_now = now_ms();
-        if settings.dns_enabled && !ptr_attempted {
-            ptr_attempted = true;
-            match crate::dns::PtrResolver::start() {
-                Ok(worker) => {
-                    ptr = Some(worker);
-                    shared.component("dns_ptr", ComponentState::Running, None);
-                }
-                Err(e) => shared.component("dns_ptr", ComponentState::Failed, Some(e.to_string())),
-            }
-        } else if !settings.dns_enabled {
-            ptr = None;
-            ptr_attempted = false;
-            name_cache.clear();
-            shared.component("dns_ptr", ComponentState::Disabled, None);
-        }
-        if let Some(worker) = &mut ptr {
-            worker.drain(&mut name_cache);
-        }
-        // Lookup checks both TTL clocks. Reclaim expired entries on the health tick.
-        if last_poll.elapsed() >= Duration::from_secs(1) {
-            name_cache.expire(clock_now);
-        }
-        stopping |=
-            shared.stop.load(Ordering::Acquire) || shared.maintenance.load(Ordering::Acquire);
-        capture.transition(
-            settings.interfaces_enabled,
-            clock_now,
-            &mut agg,
-            &mut coverage,
-        );
-        let mut clock_healthy = match refresh_hours(&mut hours, clock_now, || zone.hours(clock_now))
-        {
-            Ok(_) => {
-                shared.component("timezone", ComponentState::Running, None);
-                true
-            }
-            Err(e) => {
-                shared.component("timezone", ComponentState::Failed, Some(e.to_string()));
-                capture.ready = false;
-                agg.reset_counters();
-                pending_gap.get_or_insert(clock_now);
-                false
-            }
-        };
-        if settings.etw_enabled && !attempted && !stopping && local_tcp.is_drained() {
-            attempted = true;
-            session_os_base = shared.os_metrics.lock().unwrap().clone();
-            match etw::Session::start(event_tx.clone(), shared.metrics.clone()) {
-                Ok(s) => {
-                    local_tcp.clear();
-                    session = Some(s);
-                    etw_healthy = true;
-                    shared.component("etw", ComponentState::Running, None);
-                }
-                Err(e) => {
-                    shared.component(
-                        "etw",
-                        ComponentState::Unavailable,
-                        Some(format!("StartTrace failed: {}", e.code().0)),
-                    );
-                    shared.component("process_events", ComponentState::Unavailable, None);
-                }
-            }
-        }
-        if (!settings.etw_enabled || stopping) && session.is_some() {
-            if let Ok(os) = session.as_mut().unwrap().poll() {
-                *shared.os_metrics.lock().unwrap() = os.including(&session_os_base);
-            }
-            if let Err(e) = session.as_mut().unwrap().stop() {
-                shared.component("etw", ComponentState::Failed, Some(e.to_string()));
-                etw_healthy = false;
-            }
-            session = None;
-        }
-        if !settings.etw_enabled {
-            attempted = false;
-            shared.component("etw", ComponentState::Disabled, None);
-            last_process_event_failure = None;
-            shared.component("process_events", ComponentState::Disabled, None);
-        }
-        if shared.stop.load(Ordering::Acquire) {
-            stopping = true;
-        }
-        drain.etw_done = stopping && session.is_none();
-        loop {
-            let mut e = match evidence_rx.try_recv() {
-                Ok(e) => e,
-                Err(mpsc::TryRecvError::Empty) => {
-                    if shared.maintenance.load(Ordering::Acquire)
-                        && shared.sampler_paused.load(Ordering::Acquire)
-                    {
-                        drain.sampler_done = true;
-                    }
-                    break;
-                }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    drain.sampler_done = true;
-                    if !stopping && session.is_some() && !shared.stop.load(Ordering::Acquire) {
-                        last_process_event_failure = Some(Instant::now());
-                        shared.component(
-                            "process_events",
-                            ComponentState::Failed,
-                            Some("Process refresh sampler disconnected".into()),
-                        );
-                    }
-                    break;
-                }
-            };
-            if let Some(started) = e.process_refresh_started {
-                process_snapshot_at = e.at_ms;
-                if !stopping
-                    && session.is_some()
-                    && last_process_event_failure.is_none_or(|failure| started > failure)
-                {
-                    shared.component("process_events", ComponentState::Running, None);
-                    last_process_event_failure = None;
-                }
-            }
-            endpoints = e.endpoints;
-            if e.interfaces.is_none() {
-                endpoints.local_addresses = interfaces.addresses();
-            }
-            if let Some(table) = e.endpoint_table {
-                if let Err(e) = shared.connection_tracker.lock().unwrap().refresh(table) {
-                    shared.component("connection_detail", ComponentState::Failed, Some(e.message));
-                }
-            }
-            apply_process_snapshot(&mut process_index, &mut agg, &mut e.processes);
-            {
-                let mut data = shared.data.write().unwrap();
-                data.processes = e.processes;
-                if !e.apps.is_empty() {
-                    shared.rules.write().unwrap().register_apps(e.apps.iter().cloned());
-                    data.apps.extend(e.apps.into_iter().map(|app| (app.id, app)));
-                }
-            }
-            let Some(snapshot) = e.interfaces else { continue };
-            interfaces = snapshot;
-            address_index = interfaces.address_index();
-            if interfaces.at_ms > 0 {
-                if let Err(e) = refresh_hours(&mut hours, interfaces.at_ms, || {
-                    zone.hours(interfaces.at_ms)
-                }) {
-                    shared.component("timezone", ComponentState::Failed, Some(e.to_string()));
-                    clock_healthy = false;
-                }
-            }
-            capture.sample(
-                &interfaces,
-                if clock_healthy { &hours } else { &[] },
-                clock_now,
-                &mut agg,
-                &mut coverage,
-            );
-            let mut data = shared.data.write().unwrap();
-            data.adapters = interfaces.adapters.clone();
-            for n in data.networks.values_mut() {
-                n.connected = false;
-                n.linked_ids.clear();
-            }
-            for a in &interfaces.adapters {
-                data.networks.insert(a.network.id, a.network.clone());
-                if let Some(p) = &a.profile {
-                    let profile = data.networks.entry(p.id).or_insert_with(|| p.clone());
-                    profile.connected = p.connected;
-                    profile.removed = p.removed;
-                    profile.name = p.name.clone();
-                    for id in &p.linked_ids {
-                        if !profile.linked_ids.contains(id) {
-                            profile.linked_ids.push(*id);
-                        }
-                    }
-                }
-            }
-        }
-        let mut consumed = 0;
-        let mut producer_empty = false;
-        while consumed < 8192 {
-            let ready = if producer_empty || consumed >= 4096 {
-                local_tcp.ready(clock_now, producer_empty && session.is_none())
-            } else {
-                None
-            };
-            let (event, deferred) = if let Some(packet) = ready {
-                (etw::Event::Traffic(packet), true)
-            } else if producer_empty {
-                break;
-            } else if let Ok(event) = event_rx.try_recv() {
-                shared.metrics.depth.fetch_sub(1, Ordering::Relaxed);
-                (event, false)
-            } else {
-                producer_empty = true;
-                continue;
-            };
-            consumed += 1;
-            match event {
-                etw::Event::Process { pid, ticks, exited } => {
-                    if exited {
-                        if let Some(processes) = process_index.get_mut(&pid) {
-                            for p in processes
-                                .iter_mut()
-                                .filter(|p| p.key.start_time_utc <= ticks && p.end_ms.is_none())
-                            {
-                                p.end_ms = Some(unix_ms(ticks));
-                                agg.processes.insert(p.clone());
-                            }
-                        }
-                    }
-                    if !stopping && session.is_some() && !shared.stop.load(Ordering::Acquire) {
-                        let problem = match shared.process_changes.request(pid) {
-                            Ok(()) => None,
-                            Err(mpsc::TrySendError::Full(_)) => Some(
-                                "Process refresh queue full; periodic handle snapshots remain authoritative",
-                            ),
-                            Err(mpsc::TrySendError::Disconnected(_)) => {
-                                Some("Process refresh sampler disconnected")
-                            }
-                        };
-                        if let Some(detail) = problem {
-                            last_process_event_failure = Some(Instant::now());
-                            if !shared.stop.load(Ordering::Acquire) {
-                                shared.component(
-                                    "process_events",
-                                    ComponentState::Failed,
-                                    Some(detail.into()),
-                                );
-                            }
-                        }
-                    }
-                }
-                etw::Event::TcpOpened(packet, _) | etw::Event::TcpClosed(packet) => {
-                    let accepted = match event {
-                        etw::Event::TcpOpened(_, accepted) => Some(accepted),
-                        _ => None,
-                    };
-                    local_tcp.record(&packet, accepted, &endpoints);
-                    let at = unix_ms(packet.ticks);
-                    let key = packet_process(
-                        &process_index,
-                        process_snapshot_at,
-                        packet.pid,
-                        packet.ticks,
-                    );
-                    let app = agg.processes.resolve(key, at).and_then(|p| p.app_id);
-                    let rules = shared.rules.read().unwrap();
-                    let owner = crate::connections::EndpointOwner {
-                        process: key,
-                        app_id: app,
-                        proxy_core: app.is_some_and(|id| rules.flags(id).is_proxy_core),
-                        capture_disabled: app.is_some_and(|id| rules.flags(id).disable_app_capture),
-                    };
-                    let mut tracker = shared.connection_tracker.lock().unwrap();
-                    if let Some(accepted) = accepted {
-                        if let Err(e) = tracker.tcp_open(&packet, &owner, accepted) {
-                            shared.component(
-                                "connection_detail",
-                                ComponentState::Failed,
-                                Some(e.message),
-                            );
-                        }
-                    } else {
-                        if let Err(e) = tracker.tcp_close(&packet, key) {
-                            shared.component(
-                                "connection_detail",
-                                ComponentState::Failed,
-                                Some(e.message),
-                            );
-                        }
-                    }
-                }
-                etw::Event::Traffic(packet) => {
-                    let is_local_tcp = endpoints.local_tcp(&packet);
-                    let at = unix_ms(packet.ticks);
-                    if !deferred {
-                        shared.lag.fetch_max(
-                            now_ms().saturating_sub(at).max(0) as u64,
-                            Ordering::Relaxed,
-                        );
-                    }
-                    if is_local_tcp && !deferred && local_tcp.defer(packet) {
-                        continue;
-                    }
-                    let hour = match refresh_hours(&mut hours, at, || zone.hours(at)) {
-                        Ok(hour) => hour,
-                        Err(e) => {
-                            shared.component("timezone", ComponentState::Failed, Some(e.to_string()));
-                            clock_healthy = false;
-                            pending_gap.get_or_insert(at);
-                            continue;
-                        }
-                    };
-                    let key = packet_process(
-                        &process_index,
-                        process_snapshot_at,
-                        packet.pid,
-                        packet.ticks,
-                    );
-                    let rules = shared.rules.read().unwrap();
-                    let app = agg.processes.resolve(key, at).and_then(|p| p.app_id);
-                    if packet.transport == proxy::Transport::Udp {
-                        if let Some(key) = key {
-                            let flow = (key, packet.local, packet.remote);
-                            if udp_flows.len() < 65_536 || udp_flows.contains_key(&flow) {
-                                udp_flows.insert(flow, at);
-                            } else {
-                                udp_overflow = true;
-                            }
-                        }
-                    }
-                    let proxy = app.is_some_and(|id| rules.flags(id).is_proxy_core);
-                    let local_leg = if is_local_tcp != deferred {
-                        // An overflowing reorder window or changed local addresses leave the leg unproven.
-                        LocalLeg::Unresolved
-                    } else {
-                        local_tcp.classify(
-                            &packet,
-                            &endpoints,
-                            key,
-                            |pid, ticks| {
-                                packet_process(&process_index, process_snapshot_at, pid, ticks)
-                            },
-                            |process| {
-                                agg.processes
-                                    .resolve(Some(process), at)
-                                    .and_then(|identity| identity.app_id)
-                                    .map(|id| rules.flags(id).is_proxy_core)
-                            },
-                        )
-                    };
-                    let (adapter_id, profile_id, on_link, index) =
-                        interfaces.association(&address_index, packet.local.address, packet.remote.address, at);
-                    let label = name_cache.lookup(key, adapter_id, packet.remote.address, at);
-                    if label.is_none() {
-                        if let Some(worker) = &mut ptr {
-                            worker.request(packet.remote.address, adapter_id, index);
-                        }
-                    }
-                    let owner = crate::connections::EndpointOwner {
-                        process: key,
-                        app_id: app,
-                        proxy_core: proxy,
-                        capture_disabled: app.is_some_and(|id| rules.flags(id).disable_app_capture),
-                    };
-                    if let Err(e) = shared.connection_tracker.lock().unwrap().observe(
-                        &packet,
-                        &owner,
-                        adapter_id,
-                        profile_id,
-                        label.as_ref().map(|l| l.name.as_str()),
-                    ) {
-                        shared.component(
-                            "connection_detail",
-                            ComponentState::Failed,
-                            Some(e.message),
-                        );
-                    }
-                    let remote_ip = packet.remote.address.to_string();
-                    agg.traffic(
-                        &TrafficEvent {
-                            ts_ms: at,
-                            process: key,
-                            adapter_id,
-                            profile_id,
-                            bytes: if packet.receive {
-                                Bytes {
-                                    rx: packet.size as u64,
-                                    tx: 0,
-                                }
-                            } else {
-                                Bytes {
-                                    rx: 0,
-                                    tx: packet.size as u64,
-                                }
-                            },
-                            local_leg,
-                            on_link,
-                            host: Some((
-                                label
-                                    .as_ref()
-                                    .map(|l| l.name.clone())
-                                    .unwrap_or_else(|| remote_ip.clone()),
-                                remote_ip,
-                                label.map_or(NameEvidence::Ip, |l| l.evidence),
-                            )),
-                        },
-                        hour,
-                        &rules,
-                    );
-                    if let Some(app) = app {
-                        activity.insert(app, at);
-                    }
-                }
-            }
-        }
-        drain.events_empty = producer_empty && local_tcp.is_drained();
-        if last_connection_snapshot.elapsed() >= Duration::from_secs(1) {
-            let snapshot = Arc::new(shared.connection_tracker.lock().unwrap().snapshot());
-            let previous = shared
-                .data
-                .write()
-                .unwrap()
-                .connection_snapshot
-                .replace(snapshot);
-            drop(previous);
-            last_connection_snapshot = Instant::now();
-        }
-        let frame_end = Instant::now();
-        let now = now_ms();
-        let frame_elapsed = frame_end.duration_since(last_frame);
-        let drained = stopping && drain.complete();
-        if !final_submitted && (last_poll.elapsed() >= Duration::from_secs(1) || drained) {
-            if !settings.interfaces_enabled {
-                capture.unavailable(now, CoverageState::Disabled, &mut coverage);
-            } else if !clock_healthy
-                || capture
-                    .last_sample
-                    .is_none_or(|at| now.saturating_sub(at) > 2500)
-            {
-                capture.ready = false;
-                capture.unavailable(now, CoverageState::Failed, &mut coverage);
-                agg.reset_counters();
-            }
-        }
-        if !final_submitted && (last_poll.elapsed() >= Duration::from_secs(1) || drained) {
-            let elapsed = last_poll.elapsed().as_secs_f64();
-            let events = shared.metrics.events.load(Ordering::Relaxed);
-            *shared.events_per_second.lock().unwrap() =
-                (events - last_events) as f64 / elapsed.max(0.001);
-            last_events = events;
-            if let Some(s) = session.as_mut() {
-                match s.poll() {
-                    Ok(os) => {
-                        *shared.os_metrics.lock().unwrap() = os.including(&session_os_base);
-                        etw_healthy = true;
-                    }
-                    Err(e) => {
-                        etw_healthy = false;
-                        shared.component(
-                            "etw",
-                            ComponentState::Failed,
-                            Some(format!("ETW health query failed: {}", e.code().0)),
-                        );
-                    }
-                }
-            }
-            let os = shared.os_metrics.lock().unwrap().clone();
-            let loss = os.events_lost
-                + shared.metrics.queue_dropped.load(Ordering::Relaxed)
-                + os.realtime_buffers_lost
-                + os.log_buffers_lost;
-            let decode = shared.metrics.decode_errors.load(Ordering::Relaxed);
-            if loss > last_loss || decode > last_decode {
-                local_tcp.clear();
-            }
-            local_tcp.expire(now);
-            let mut flags = 0;
-            if loss > last_loss {
-                flags |= quality_flags::ETW_LOSS;
-            }
-            if decode > last_decode {
-                flags |= quality_flags::DECODE_LOSS;
-            }
-            if settings.etw_enabled && !etw_healthy {
-                flags |= quality_flags::SOURCE_GAP;
-            }
-            interval_flags |= flags;
-            let state = if !settings.etw_enabled {
-                CoverageState::Disabled
-            } else if !etw_healthy {
-                CoverageState::Failed
-            } else if flags != 0 {
-                CoverageState::Partial
-            } else {
-                CoverageState::Complete
-            };
-            if flags != 0 {
-                shared
-                    .connection_tracker
-                    .lock()
-                    .unwrap()
-                    .mark_quality(flags);
-                for row in absolute_processes.values_mut().filter(|r| {
-                    hours.iter().any(|h| {
-                        h.range.start_ms == r.key.usage.hour_ms && h.range.end_ms > health_at
-                    })
-                }) {
-                    row.quality_flags |= flags;
-                }
-                for row in absolute_hosts.values_mut().filter(|r| {
-                    hours
-                        .iter()
-                        .any(|h| h.range.start_ms == r.hour_ms && h.range.end_ms > health_at)
-                }) {
-                    row.quality_flags |= flags;
-                }
-                for row in absolute.values_mut().filter(|r| {
-                    hours.iter().any(|h| {
-                        h.range.start_ms == r.key.hour_ms
-                            && h.range.start_ms < now
-                            && h.range.end_ms > health_at
-                    })
-                }) {
-                    row.quality_flags |= flags;
-                    dirty.insert(row.key.clone());
-                }
-                coverage.push(agg.mark_etw_quality(
-                    TimeRange {
-                        start_ms: health_at,
-                        end_ms: now.max(health_at + 1),
-                    },
-                    flags,
-                    &hours,
-                ));
-            } else {
-                coverage.push(Coverage {
-                    source: CoverageSource::Etw,
-                    adapter_id: None,
-                    range: TimeRange {
-                        start_ms: health_at,
-                        end_ms: now.max(health_at + 1),
-                    },
-                    state,
-                    quality_flags: 0,
-                    continue_previous: !first_health_interval,
-                });
-            }
-            first_health_interval = false;
-            health_at = now;
-            last_loss = loss;
-            last_decode = decode;
-            last_poll = Instant::now();
-            agg.processes.expire(now);
-        }
-        if !final_submitted
-            && (frame_elapsed >= Duration::from_millis(settings.sample_interval_ms as u64)
-                || drained)
-        {
-            let elapsed = frame_elapsed.as_millis() as u64;
-            seq += 1;
-            let rows: Vec<_> = agg.usage().cloned().collect();
-            let details = agg.batch(0);
-            let mut dimensions = Vec::<AppNetworkAmount>::new();
-            for r in &rows {
-                let amount = Amount {
-                    bytes: r.bytes,
-                    availability: Availability::Complete,
-                    quality_flags: r.quality_flags,
-                };
-                if let Some(d) = dimensions.iter_mut().find(|d| {
-                    d.scope == r.key.scope
-                        && d.app_id == r.key.app_id
-                        && d.adapter_id == r.key.adapter_id
-                        && d.profile_id == r.key.profile_id
-                }) {
-                    d.amount.bytes.rx += amount.bytes.rx;
-                    d.amount.bytes.tx += amount.bytes.tx;
-                    d.amount.quality_flags |= amount.quality_flags;
-                } else {
-                    dimensions.push(AppNetworkAmount {
-                        scope: r.key.scope,
-                        app_id: r.key.app_id,
-                        adapter_id: r.key.adapter_id,
-                        profile_id: r.key.profile_id,
-                        amount,
-                    });
-                }
-            }
-            let rules = shared.rules.read().unwrap().clone();
-            udp_flows.retain(|_, at| now.saturating_sub(*at) <= 30_000);
-            if udp_flows.is_empty() {
-                udp_overflow = false;
-            }
-            {
-                let mut data = shared.data.write().unwrap();
-                data.connections.clear();
-                data.process_connections.clear();
-                data.process_rates = details.process_usage.clone();
-                for detail in &details.process_usage {
-                    if detail.bytes.total() > 0 {
-                        data.process_last_active.insert(detail.key.process, now);
-                    }
-                }
-                data.process_last_active.retain(|_, at| now - *at < 5000);
-                for endpoint in endpoints.endpoints.iter().filter(|e| {
-                    e.transport == proxy::Transport::Tcp && !e.listening && e.remote.is_some()
-                }) {
-                    if let Some(app) = agg
-                        .processes
-                        .resolve(endpoint.process, now)
-                        .and_then(|p| p.app_id)
-                    {
-                        *data.connections.entry(app).or_default() += 1;
-                        if let Some(key) = endpoint.process {
-                            *data.process_connections.entry(key).or_default() += 1;
-                        }
-                    }
-                }
-                for ((key, _, _), at) in &udp_flows {
-                    *data.process_connections.entry(*key).or_default() += 1;
-                    if let Some(app) = agg
-                        .processes
-                        .resolve(Some(*key), *at)
-                        .and_then(|p| p.app_id)
-                    {
-                        *data.connections.entry(app).or_default() += 1;
-                    }
-                }
-                data.connection_counts_at =
-                    (!udp_overflow && endpoints.at_ms > 0).then_some(endpoints.at_ms);
-            }
-            let mut scope_rates = Vec::new();
-            for scope in [
-                Scope::App,
-                Scope::Physical,
-                Scope::Proxy,
-                Scope::Lan,
-                Scope::Virtual,
-                Scope::Unattributed,
-            ] {
-                let interface = matches!(scope, Scope::Physical | Scope::Virtual);
-                let enabled = if interface {
-                    settings.interfaces_enabled
-                } else {
-                    settings.etw_enabled
-                };
-                let running = if interface {
-                    capture.ready
-                        && interfaces.at_ms > 0
-                        && now - interfaces.at_ms < 2500
-                        && clock_healthy
-                } else {
-                    etw_healthy && clock_healthy
-                };
-                let mut amount = Amount {
-                    bytes: Bytes::default(),
-                    availability: if !enabled {
-                        Availability::Disabled
-                    } else if !running {
-                        Availability::NoData
-                    } else {
-                        Availability::Complete
-                    },
-                    quality_flags: if interface { 0 } else { interval_flags },
-                };
-                for d in dimensions.iter().filter(|d| d.scope == scope) {
-                    if scope == Scope::App
-                        && d.app_id
-                            .is_some_and(|id| excludes_from_app_net(rules.flags(id)))
-                    {
-                        continue;
-                    }
-                    amount.bytes.rx += d.amount.bytes.rx;
-                    amount.bytes.tx += d.amount.bytes.tx;
-                    amount.quality_flags |= d.amount.quality_flags;
-                }
-                if amount.quality_flags != 0 && running {
-                    amount.availability = Availability::Partial;
-                }
-                scope_rates.push(ScopeRate {
-                    scope,
-                    amount,
-                    rate: None,
-                });
-            }
-            let mut per_app_rates = Vec::new();
-            let mut per_network_rates = Vec::new();
-            for d in &dimensions {
-                if let Some(id) = d.app_id {
-                    per_app_rates.push(AppRate {
-                        app_id: id,
-                        scope: d.scope,
-                        amount: d.amount,
-                        rate: None,
-                    });
-                }
-                per_network_rates.push(NetworkRate {
-                    adapter_id: d.adapter_id,
-                    profile_id: d.profile_id,
-                    scope: d.scope,
-                    amount: d.amount,
-                    rate: None,
-                });
-            }
-            let sample = LiveSample {
-                seq,
-                start_ms: frame_start,
-                ts_ms: now,
-                elapsed_ms: elapsed,
-                scope_rates,
-                per_app_rates,
-                per_network_rates,
-            };
-            let published = {
-                let mut ring = shared.ring.lock().unwrap();
-                if let Err(e) = ring.set_interval(settings.sample_interval_ms) {
-                    shared.component("ring", ComponentState::Failed, Some(e.to_string()));
-                }
-                let monotonic_ms = frame_end.duration_since(shared.started).as_millis() as u64;
-                match ring.push_detailed(sample, monotonic_ms, dimensions.clone()) {
-                    Ok(gaps) => ring.latest().map(|sample| (sample, gaps)),
-                    Err(e) => {
-                        shared.component("ring", ComponentState::Failed, Some(e.to_string()));
-                        None
-                    }
-                }
-            };
-            if let Some((sample, gaps)) = published {
-                {
-                    let mut data = shared.data.write().unwrap();
-                    data.current = Some(sample.clone());
-                    data.last_active.extend(activity.drain());
-                }
-                let subscribers: Vec<_> = shared
-                    .subscribers
-                    .lock()
-                    .unwrap()
-                    .values()
-                    .cloned()
-                    .collect();
-                for sub in subscribers {
-                    let dropped = sub
-                        .lock()
-                        .unwrap()
-                        .publish(&sample, &dimensions, &gaps, &rules);
-                    shared.ipc_dropped.fetch_add(dropped, Ordering::Relaxed);
-                }
-            }
-            drop(rules);
-            // Persistent absolute values are separate from interval aggregates and bounded independently.
-            let estimate = (absolute.capacity() + rows.len())
-                * (std::mem::size_of::<UsageRow>() + std::mem::size_of::<UsageKey>() + 32)
-                * 4
-                + coverage.len() * std::mem::size_of::<Coverage>()
-                + (absolute_processes.capacity() + details.process_usage.len())
-                    * (std::mem::size_of::<netfacet_core::detail::ProcessUsageRow>() + 64)
-                    * 4
-                + (absolute_hosts.capacity() + details.hosts.len())
-                    * (std::mem::size_of::<HostUsage>() + 64)
-                    * 4
-                + absolute_hosts
-                    .values()
-                    .chain(details.hosts.iter())
-                    .map(|h| (h.host.capacity() + h.remote_ip.capacity()) * 4)
-                    .sum::<usize>();
-            let persist = estimate < crate::storage::PENDING_BUDGET && pending_gap.is_none();
-            if persist {
-                for r in rows {
-                    dirty.insert(r.key.clone());
-                    let value = absolute.entry(r.key.clone()).or_insert(UsageRow {
-                        key: r.key,
-                        bytes: Bytes::default(),
-                        quality_flags: 0,
-                    });
-                    value.bytes.rx += r.bytes.rx;
-                    value.bytes.tx += r.bytes.tx;
-                    value.quality_flags |= r.quality_flags;
-                }
-            } else {
-                pending_gap.get_or_insert(frame_start);
-            }
-            if persist {
-                for r in details.process_usage {
-                    let value = absolute_processes.entry(r.key.clone()).or_insert(
-                        netfacet_core::detail::ProcessUsageRow {
-                            key: r.key,
-                            bytes: Bytes::default(),
-                            quality_flags: 0,
-                        },
-                    );
-                    value.bytes.rx = value.bytes.rx.saturating_add(r.bytes.rx);
-                    value.bytes.tx = value.bytes.tx.saturating_add(r.bytes.tx);
-                    value.quality_flags |= r.quality_flags;
-                }
-                for r in details.hosts {
-                    let key = HostFactKey::from(&r);
-                    if let Some(value) = absolute_hosts.get_mut(&key) {
-                        value.bytes.rx = value.bytes.rx.saturating_add(r.bytes.rx);
-                        value.bytes.tx = value.bytes.tx.saturating_add(r.bytes.tx);
-                        value.quality_flags |= r.quality_flags;
-                        value.first_ms = value.first_ms.min(r.first_ms);
-                        value.last_ms = value.last_ms.max(r.last_ms);
-                    } else {
-                        host_text_bytes += host_bytes(&r);
-                        absolute_hosts.insert(key, r);
-                    }
-                }
-            }
-            agg.evict_before(i64::MAX);
-            frame_start = now;
-            last_frame = frame_end;
-            interval_flags = 0;
-        }
-        if let Some(rx) = &ack {
-            let result = match rx.try_recv() {
-                Ok(result) => Some(result),
-                Err(mpsc::TryRecvError::Empty) => None,
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    let failure = error(
-                        ErrorCode::StorageUnavailable,
-                        "Storage writer disconnected before acknowledging COMMIT",
-                    );
-                    shared.storage.status.lock().unwrap().failed = Some(failure.clone());
-                    Some(Err(failure))
-                }
-            };
-            if let Some(result) = result {
-                match result {
-                    Ok(_) => {
-                        inflight = None;
-                        if final_submitted {
-                            final_acked = true;
-                        }
-                        absolute.retain(|k, _| k.hour_ms >= now - 7_200_000);
-                        absolute_processes.retain(|k, _| k.usage.hour_ms >= now - 7_200_000);
-                        absolute_hosts.retain(|_, row| {
-                            let keep = row.hour_ms >= now - 7_200_000;
-                            if !keep {
-                                host_text_bytes -= host_bytes(row);
-                            }
-                            keep
-                        });
-                    }
-                    Err(e) => {
-                        if let Some(batch) = inflight.take() {
-                            coverage.extend(batch.coverage.iter().cloned());
-                        }
-                        dirty.extend(absolute.keys().cloned());
-                        shared.component("storage_writer", ComponentState::Failed, Some(e.message))
-                    }
-                }
-                ack = None;
-            }
-        }
-        let blocked = shared.storage.status.lock().unwrap().failed.is_some();
-        if !blocked
-            && ack.is_none()
-            && (last_commit.elapsed() >= Duration::from_secs(5) || stopping || dirty.len() >= 4096)
-            && (!stopping || drained)
-            && !final_submitted
-        {
-            if let Some(start) = pending_gap.take() {
-                let mut status = shared.storage.status.lock().unwrap();
-                if let Some(last) = status.gaps.last_mut().filter(|g| g.start_ms == start) {
-                    last.end_ms = now.max(start + 1);
-                } else {
-                    status.gaps.push(TimeRange {
-                        start_ms: start,
-                        end_ms: now.max(start + 1),
-                    });
-                }
-                if status.gaps.len() > 256 {
-                    let first = status.gaps.remove(0);
-                    status.gaps[0].start_ms = first.start_ms;
-                }
-                coverage.push(Coverage {
-                    source: CoverageSource::Etw,
-                    adapter_id: None,
-                    range: TimeRange {
-                        start_ms: start,
-                        end_ms: now.max(start + 1),
-                    },
-                    state: CoverageState::Failed,
-                    quality_flags: quality_flags::SOURCE_GAP,
-                    continue_previous: false,
-                });
-                for adapter in &interfaces.adapters {
-                    coverage.push(Coverage {
-                        source: CoverageSource::Interface,
-                        adapter_id: Some(adapter.network.id),
-                        range: TimeRange {
-                            start_ms: start,
-                            end_ms: now.max(start + 1),
-                        },
-                        state: CoverageState::Failed,
-                        quality_flags: quality_flags::SOURCE_GAP,
-                        continue_previous: false,
-                    });
-                }
-            }
-            sequence += 1;
-            let batch = Arc::new(UsageBatch {
-                sequence,
-                usage: absolute.values().cloned().collect(),
-                hosts: absolute_hosts.values().cloned().collect(),
-                process_usage: absolute_processes.values().cloned().collect(),
-                coverage: std::mem::take(&mut coverage),
-                notifications: None,
-                ..UsageBatch::default()
-            });
-            let (tx, rx) = mpsc::sync_channel(1);
-            let cutoff = if session.is_some() {
-                hours
-                    .iter()
-                    .find(|h| h.contains(now))
-                    .map(|h| h.range.start_ms)
-            } else {
-                None
-            };
-            match shared.storage.batches.try_send(Batch {
-                batch: batch.clone(),
-                hours: hours.clone(),
-                ack: tx,
-                cutoff,
-            }) {
-                Ok(()) => {
-                    inflight = Some(batch);
-                    ack = Some(rx);
-                    dirty.clear();
-                    if drained {
-                        final_submitted = true;
-                    }
-                    last_commit = Instant::now();
-                }
-                Err(mpsc::TrySendError::Full(b)) => {
-                    coverage.extend(b.batch.coverage.iter().cloned());
-                    sequence -= 1;
-                }
-                Err(mpsc::TrySendError::Disconnected(b)) => {
-                    coverage.extend(b.batch.coverage.iter().cloned());
-                    sequence -= 1;
-                    shared.storage.status.lock().unwrap().failed = Some(error(
-                        ErrorCode::StorageUnavailable,
-                        "Storage writer is unavailable",
-                    ));
-                }
-            }
-        }
-        shared.storage.status.lock().unwrap().pending_bytes = ((absolute.len()
-            + inflight.as_ref().map_or(0, |b| b.usage.len()))
-            * std::mem::size_of::<UsageRow>()
-            + (absolute_processes.len() + inflight.as_ref().map_or(0, |b| b.process_usage.len()))
-                * std::mem::size_of::<netfacet_core::detail::ProcessUsageRow>()
-            + (absolute_hosts.len() + inflight.as_ref().map_or(0, |b| b.hosts.len()))
-                * std::mem::size_of::<HostUsage>()
-            + host_text_bytes
-            + coverage.len() * std::mem::size_of::<Coverage>())
-            as u64;
-        if blocked {
-            pending_gap.get_or_insert(now);
-            if coverage.len() > 512 {
-                coverage.truncate(512);
-            }
-        }
-        if let Some(start) = pending_gap {
-            let mut status = shared.storage.status.lock().unwrap();
-            if let Some(last) = status.gaps.last_mut().filter(|g| g.start_ms == start) {
-                last.end_ms = now.max(start + 1);
-            } else {
-                status.gaps.push(TimeRange {
-                    start_ms: start,
-                    end_ms: now.max(start + 1),
-                });
-            }
-            if status.gaps.len() > 256 {
-                let first = status.gaps.remove(0);
-                status.gaps[0].start_ms = first.start_ms;
-            }
-        }
-        if drained && (final_acked || blocked) {
-            if blocked {
-                crate::service::log(
-                    "Service stopping with unavailable storage; uncommitted traffic and storage gaps remain incomplete",
-                );
-            }
-            for sub in shared.subscribers.lock().unwrap().values() {
-                sub.lock().unwrap().event(LiveEvent::Gap {
-                    first_missing_seq: seq + 1,
-                    last_missing_seq: seq + 1,
-                    reason: GapReason::CollectorStopped,
-                });
-            }
-            return AggregateSeed {
-                usage: absolute.into_values().collect(),
-                hosts: absolute_hosts.into_values().collect(),
-                process_usage: absolute_processes.into_values().collect(),
-                sequence,
-            };
-        }
-        if consumed == 0 {
-            std::thread::park_timeout(Duration::from_millis(5));
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    mod history_contract;
+
     use super::*;
+    use super::{
+        aggregation::{ProducerDrain, aggregate_loop},
+        capture::{InterfaceCapture, apply_process_snapshot, refresh_hours},
+        management::firewall_observe_apply_with,
+        sampling::{Evidence, sample_network_identity},
+    };
+    use crate::proxy;
+    use netfacet_core::{aggregate::Aggregator, store::*};
+    use std::sync::mpsc;
     use netfacet_core::history::{OffsetSegment, generate_hours};
     fn isolated(run: impl FnOnce(&Arc<Shared>)) {
         static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -2990,6 +830,36 @@ mod tests {
         drop(state);
         std::fs::remove_file(path).unwrap();
     }
+
+    #[test]
+    fn diagnostics_report_capture_counters_and_storage_failure_together() {
+        isolated(|state| {
+            state.os_metrics.lock().unwrap().events_lost = 3;
+            state.metrics.queue_dropped.store(2, Ordering::Relaxed);
+            state.component("sampler_queue", ComponentState::Running, None);
+            {
+                let mut status = state.storage.status.lock().unwrap();
+                status.failed = Some(error(ErrorCode::StorageUnavailable, "test failure"));
+                status.pending_bytes = 123;
+            }
+            let snapshot = state.diagnostics();
+            assert_eq!(snapshot.dropped_events, 5);
+            assert_eq!(snapshot.storage_pending_bytes, 123);
+            assert_eq!(snapshot.components, state.components());
+            let storage = snapshot
+                .components
+                .iter()
+                .find(|c| c.name == "storage")
+                .unwrap();
+            assert_eq!(storage.state, ComponentState::Failed);
+            assert_eq!(storage.last_error.as_deref(), Some("test failure"));
+            assert_eq!(
+                snapshot.nominal_ring_capacity,
+                state.ring.lock().unwrap().nominal_capacity() as u32
+            );
+        });
+    }
+
     #[test]
     fn rules_list_reads_published_rules_even_when_writer_queue_is_full() {
         isolated(|state| {
@@ -3161,7 +1031,7 @@ mod tests {
             let old_state = state.clone();
             let old_observed = observed.clone();
             let old = std::thread::spawn(move || {
-                let gate = old_state.database_gate.read().unwrap();
+                let gate = old_state.maintenance.read();
                 let _operation = old_state.firewall_operation(&gate);
                 old_observed.lock().unwrap().0 = 1;
                 entered.send(()).unwrap();
@@ -3176,7 +1046,7 @@ mod tests {
             let new_state = state.clone();
             let new_observed = observed.clone();
             let newer = std::thread::spawn(move || {
-                let gate = new_state.database_gate.read().unwrap();
+                let gate = new_state.maintenance.read();
                 attempted.send(()).unwrap();
                 let _operation = new_state.firewall_operation(&gate);
                 let mut s = new_observed.lock().unwrap();
@@ -3194,7 +1064,7 @@ mod tests {
             let applying_state = state.clone();
             let applying_observed = observed.clone();
             let applying = std::thread::spawn(move || {
-                let gate = applying_state.database_gate.read().unwrap();
+                let gate = applying_state.maintenance.read();
                 let _operation = applying_state.firewall_operation(&gate);
                 applying_observed.lock().unwrap().0 = 3;
                 entered.send(()).unwrap();
@@ -3209,7 +1079,7 @@ mod tests {
             let stop_state = state.clone();
             let stop_observed = observed.clone();
             let stopping = std::thread::spawn(move || {
-                let gate = stop_state.database_gate.read().unwrap();
+                let gate = stop_state.maintenance.read();
                 attempted.send(()).unwrap();
                 let _operation = stop_state.firewall_operation(&gate);
                 stop_observed.lock().unwrap().2 = false;
@@ -3218,7 +1088,7 @@ mod tests {
             waiting.recv().unwrap();
             assert!(stop_ack.try_recv().is_err());
             assert!(
-                state.database_gate.try_write().is_err(),
+                state.maintenance.test_gate().try_write().is_err(),
                 "restore waits outside all firewall operations"
             );
             assert_eq!(observed.lock().unwrap().1, 2);
@@ -3268,7 +1138,7 @@ mod tests {
             state.publish_rules("test", RuleSet::default());
             assert_eq!(state.rules.read().unwrap().revision(), 1);
             assert!(state.rules.read().unwrap().flags(42).is_proxy_core);
-            *state.epoch.write().unwrap() = "restored".into();
+            state.maintenance.set_test_epoch("restored");
             *state.settings.write().unwrap() = old.clone();
             *state.rules.write().unwrap() = RuleSet::default();
             state.publish_settings("test", newer);
@@ -3280,7 +1150,7 @@ mod tests {
     #[test]
     fn queued_identity_jobs_never_enter_after_epoch_change_or_during_restore() {
         isolated(|state| {
-            let gate = state.database_gate.write().unwrap();
+            let gate = state.maintenance.test_gate().write().unwrap();
             let shared = state.clone();
             let scanned = Arc::new(AtomicBool::new(false));
             let marker = scanned.clone();
@@ -3307,7 +1177,7 @@ mod tests {
                 .unwrap();
             ready.recv().unwrap();
             assert!(!scanned.load(Ordering::Acquire));
-            *state.epoch.write().unwrap() = "new".into();
+            state.maintenance.set_test_epoch("new");
             drop(gate);
             loop {
                 let status = state
@@ -3323,7 +1193,7 @@ mod tests {
                 std::thread::yield_now();
             }
             assert!(!scanned.load(Ordering::Acquire));
-            state.maintenance.store(true, Ordering::Release);
+            state.maintenance.request_test_pause();
             let shared = state.clone();
             let marker = scanned.clone();
             let accepted = state
@@ -3651,50 +1521,6 @@ mod tests {
         assert!(drain.complete());
     }
     #[test]
-    fn full_evidence_queue_retains_the_shutdown_tail() {
-        let (tx, rx) = mpsc::sync_channel(1);
-        tx.send(1).unwrap();
-        let stop = Arc::new(AtomicBool::new(true));
-        let join = std::thread::spawn(move || {
-            publish_evidence(&tx, 2, &stop).unwrap();
-        });
-        assert_eq!(rx.recv().unwrap(), 1);
-        assert_eq!(rx.recv().unwrap(), 2);
-        join.join().unwrap();
-    }
-    #[test]
-    fn process_refresh_queue_coalesces_pids_and_keeps_distinct_pressure_visible() {
-        let (queue, rx) = ProcessRefreshQueue::new(2);
-        for _ in 0..64 {
-            queue.request(10).unwrap();
-        }
-        queue.request(20).unwrap();
-        assert_eq!(queue.request(30), Err(mpsc::TrySendError::Full(30)));
-
-        rx.try_recv().unwrap();
-        queue.request(10).unwrap();
-        assert_eq!(queue.take(&rx), HashSet::from([10, 20]));
-        queue.request(10).unwrap();
-        assert_eq!(queue.take(&rx), HashSet::from([10]));
-
-        drop(rx);
-        assert_eq!(queue.request(30), Err(mpsc::TrySendError::Disconnected(30)));
-    }
-    #[test]
-    fn process_burst_during_sampler_wakeup_is_drained_once() {
-        let (queue, rx) = ProcessRefreshQueue::new(4096);
-        queue.request(1).unwrap();
-        rx.try_recv().unwrap();
-        for pid in 1..=512 {
-            queue.request(pid).unwrap();
-        }
-        assert!(rx.try_recv().is_err());
-        assert_eq!(queue.take(&rx), (1..=512).collect());
-        queue.request(42).unwrap();
-        rx.try_recv().unwrap();
-        assert_eq!(queue.take(&rx), HashSet::from([42]));
-    }
-    #[test]
     fn process_snapshot_preserves_observed_exit_without_closing_reused_pid() {
         let mut index = HashMap::new();
         let mut agg = Aggregator::default();
@@ -3916,9 +1742,8 @@ mod tests {
     fn shared(storage: Storage, seed: Seed) -> Arc<Shared> {
         static NEXT_ARTIFACT: AtomicU64 = AtomicU64::new(0);
         let started = storage.started;
-        let (process_changes, _) = ProcessRefreshQueue::new(1);
         Arc::new(Shared {
-            epoch: RwLock::new("test".into()),
+            maintenance: Maintenance::new("test".into()),
             jobs: Mutex::new(crate::jobs::JobManager::new(1, 4).unwrap()),
             artifacts: {
                 let directory = std::env::temp_dir().join(format!(
@@ -3937,10 +1762,6 @@ mod tests {
             firewall_operations: Mutex::new(()),
             backup_active: Arc::new(AtomicBool::new(false)),
             connection_tracker: Mutex::new(Default::default()),
-            maintenance: AtomicBool::new(false),
-            database_gate: RwLock::new(()),
-            sampler_paused: AtomicBool::new(false),
-            aggregate_paused: AtomicBool::new(false),
             srum_status: Mutex::new(SrumStatus {
                 state: JobState::Succeeded,
                 job_id: None,
@@ -3966,10 +1787,100 @@ mod tests {
             events_per_second: Mutex::new(0.0),
             started,
             next_subscription: AtomicU64::new(1),
-            process_changes,
             pages: Mutex::new(HashMap::new()),
         })
     }
+    #[test]
+    fn supervisor_detects_a_worker_return_before_shutdown() {
+        isolated(|state| {
+            let (release, wait) = mpsc::channel::<()>();
+            let runtime = Runtime {
+                shared: state.clone(),
+                sampler: Some(std::thread::spawn(move || {
+                    let _ = wait.recv_timeout(Duration::from_secs(3));
+                })),
+                aggregate: None,
+                writer: None,
+                coordinator: None,
+            };
+            assert_eq!(runtime.finished_worker(), None);
+            release.send(()).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while runtime.finished_worker().is_none() && Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+            assert_eq!(runtime.finished_worker(), Some("sampler"));
+        });
+    }
+
+    #[test]
+    fn subscription_registration_waits_for_epoch_and_ring_replacement() {
+        isolated(|state| {
+            let query = LiveSubscribe {
+                traffic: TrafficFilter {
+                    scope: Scope::App,
+                    networks: NetworkSelection::AllEligible {},
+                    app_ids: vec![],
+                    direction: Direction::Total,
+                },
+                window_seconds: 300,
+                include_per_app: false,
+                include_per_network: false,
+                overlay_proxy: false,
+            };
+            let now = now_ms();
+            state.ring.lock().unwrap().push(LiveSample {
+                seq: 17, start_ms: now - 1000, ts_ms: now, elapsed_ms: 1000,
+                scope_rates: vec![], per_app_rates: vec![], per_network_rates: vec![],
+            }, 1000).unwrap();
+            let old = state.subscribe_live(1, &query).unwrap();
+            assert_eq!(old.accepted.next_seq, 18);
+            assert_eq!(old.snapshot.len(), 1);
+            let gate = state.maintenance.test_gate().write().unwrap();
+            state.maintenance.set_test_epoch("next");
+            let (tx, rx) = mpsc::channel();
+            let reader = state.clone();
+            let thread = std::thread::spawn(move || {
+                tx.send(reader.subscribe_live(2, &query)).unwrap();
+            });
+            assert!(matches!(
+                rx.recv_timeout(Duration::from_millis(50)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ));
+            *state.ring.lock().unwrap() = LiveRing::new(1000).unwrap();
+            drop(gate);
+            let new = rx.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
+            thread.join().unwrap();
+            assert_eq!(new.accepted.stream_epoch, "next");
+            assert_eq!(new.accepted.next_seq, 1);
+            assert!(new.snapshot.is_empty());
+            assert!(state.maintenance.test_gate().try_write().is_ok());
+        });
+    }
+
+    #[test]
+    fn resuming_without_replacement_keeps_the_live_sequence_in_the_same_epoch() {
+        isolated(|state| {
+            state.settings.write().unwrap().collection.etw_enabled = false;
+            let (_sampler, queues) = sampling::queues();
+            let zone = || crate::timezone::Zone::named("UTC").unwrap();
+            let epoch = state.epoch();
+            state.maintenance.request_test_pause();
+            state.maintenance.acknowledge_test_pause();
+            let previous = aggregate_loop(state, &queues, AggregateSeed::default(), zone());
+            let last = state.ring.lock().unwrap().latest().unwrap().seq;
+
+            // A cancelled restore leaves the old ring and subscriber cursors in place.
+            state.maintenance.cancel_test_pause();
+            let resumed = state.resume_aggregation(&epoch, previous).unwrap();
+            state.maintenance.request_test_pause();
+            state.maintenance.acknowledge_test_pause();
+            aggregate_loop(state, &queues, resumed, zone());
+            assert_eq!(state.epoch(), epoch);
+            assert_eq!(state.ring.lock().unwrap().latest().unwrap().seq, last + 1);
+        });
+    }
+
     #[test]
     fn shutdown_commits_a_sampler_tail_that_arrives_after_the_stop_flag() {
         let path = std::env::temp_dir().join(format!(
@@ -3996,13 +1907,19 @@ mod tests {
         let seed = ready.recv().unwrap().unwrap();
         let sequence = seed.sequence;
         let state = shared(storage, seed);
-        let (tx, rx) = mpsc::sync_channel(2);
+        let (sampler, queues) = sampling::queues();
         let s = state.clone();
         let aggregate = std::thread::spawn(move || {
-            aggregate_loop(s, &rx, vec![], vec![], vec![], sequence, zone)
+            aggregate_loop(
+                &s,
+                &queues,
+                AggregateSeed { sequence, ..Default::default() },
+                zone,
+            )
         });
+        let publish = |evidence| sampler.publish(evidence, &state.stop).unwrap();
         let at = now_ms() + 100;
-        tx.send(Evidence {
+        publish(Evidence {
             at_ms: at,
             process_refresh_started: Some(Instant::now()),
             interfaces: Some(snapshot(at, 100)),
@@ -4010,14 +1927,13 @@ mod tests {
             endpoint_table: None,
             processes: vec![],
             apps: vec![],
-        })
-        .unwrap();
+        });
         let deadline = Instant::now() + Duration::from_secs(2);
         while state.data.read().unwrap().networks.is_empty() && Instant::now() < deadline {
             std::thread::yield_now();
         }
         assert!(!state.data.read().unwrap().networks.is_empty());
-        tx.send(Evidence {
+        publish(Evidence {
             at_ms: at + 500,
             process_refresh_started: None,
             interfaces: None,
@@ -4025,11 +1941,10 @@ mod tests {
             endpoint_table: None,
             processes: vec![],
             apps: vec![],
-        })
-        .unwrap();
+        });
         state.stop.store(true, Ordering::Release);
         std::thread::sleep(Duration::from_millis(50));
-        tx.send(Evidence {
+        publish(Evidence {
             at_ms: at + 1000,
             process_refresh_started: Some(Instant::now()),
             interfaces: Some(snapshot(at + 1000, 125)),
@@ -4037,9 +1952,8 @@ mod tests {
             endpoint_table: None,
             processes: vec![],
             apps: vec![],
-        })
-        .unwrap();
-        drop(tx);
+        });
+        drop(sampler);
         aggregate.join().unwrap();
         assert!(state.storage.status.lock().unwrap().last_commit.is_some());
         state
@@ -4279,8 +2193,6 @@ mod tests {
                 .unwrap();
             offset += chunk.len() as u64;
         }
-        state.sampler_paused.store(true, Ordering::Release);
-        state.aggregate_paused.store(true, Ordering::Release);
         let old_epoch = state.epoch();
         let restore = state.clone();
         let accepted = state
@@ -4307,6 +2219,11 @@ mod tests {
             )
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
+        while !state.restoring() {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        state.maintenance.acknowledge_test_restore();
         loop {
             let status = state
                 .jobs
@@ -4324,7 +2241,7 @@ mod tests {
             }
         }
         assert_ne!(state.epoch(), old_epoch);
-        assert!(!state.maintenance.load(Ordering::Acquire));
+        assert!(!state.restoring());
         assert_eq!(
             state
                 .data

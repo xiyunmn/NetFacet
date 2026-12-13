@@ -1,6 +1,7 @@
 //! Exhaustive protocol dispatch. OS work runs outside the persistence thread.
 use crate::framing::error;
 use netfacet_protocol::*;
+pub use netfacet_protocol::validation::{requires_admin, validate_boundary};
 
 #[cfg(windows)]
 pub(crate) fn firewall_mutation_result(
@@ -13,60 +14,6 @@ pub(crate) fn firewall_mutation_result(
         ));
     }
     Ok(())
-}
-pub fn requires_admin(request: &Request) -> bool {
-    match request {
-        Request::Hello { .. }
-        | Request::Cancel { .. }
-        | Request::PaginationRelease { .. }
-        | Request::NetworksList { .. }
-        | Request::LiveSubscribe(_)
-        | Request::LiveUnsubscribe { .. }
-        | Request::AppsList(_)
-        | Request::HistoryQuery(_)
-        | Request::HistoryExport { .. }
-        | Request::ConnectionsLive(_)
-        | Request::ConnectionRoute { .. }
-        | Request::HostsHistory(_)
-        | Request::PortsLocal(_)
-        | Request::RulesList
-        | Request::RulesPreview { .. }
-        | Request::FirewallList { .. }
-        | Request::DevicesList(_)
-        | Request::NotificationsList(_)
-        | Request::NotificationsMarkRead { .. }
-        | Request::NotificationsDismiss { .. }
-        | Request::NotificationsWatch { .. }
-        | Request::SettingsGet
-        | Request::SrumStatus
-        | Request::JobsGet { .. }
-        | Request::JobsCancel { .. }
-        | Request::DiagnosticsSnapshot
-        | Request::DiagnosticsExport
-        | Request::ArtifactsRead { .. }
-        | Request::ArtifactsRelease { .. } => false,
-        Request::RulesUpsert { .. }
-        | Request::RulesDelete { .. }
-        | Request::RulesPatchApps { .. }
-        | Request::FirewallUpsert { .. }
-        | Request::FirewallDelete { .. }
-        | Request::FirewallSetEnabled { .. }
-        | Request::FirewallSetManagement { .. }
-        | Request::FirewallDisableAll { .. }
-        | Request::FirewallDeleteAll { .. }
-        | Request::DevicesScan(_)
-        | Request::DevicesUpdate { .. }
-        | Request::DevicesRemove { .. }
-        | Request::DevicesMerge { .. }
-        | Request::SettingsUpdate { .. }
-        | Request::SettingsReset { .. }
-        | Request::SettingsRetryStorage
-        | Request::SrumImport
-        | Request::StorageBackup
-        | Request::StorageRestoreBegin { .. }
-        | Request::StorageRestoreWrite { .. }
-        | Request::StorageRestoreCommit { .. } => true,
-    }
 }
 pub fn authorize(request: &Request, permissions: &Permissions) -> Result<(), ApiError> {
     if !permissions.read || requires_admin(request) && !permissions.manage_machine {
@@ -97,7 +44,7 @@ pub fn execute(
     authorize(&request, permissions)?;
     validate_boundary(&request)?;
     control.check()?;
-    if shared.maintenance.load(Ordering::Acquire)
+    if shared.restoring()
         && !matches!(
             request,
             Request::Hello { .. }
@@ -111,8 +58,7 @@ pub fn execute(
         return Err(error(ErrorCode::Busy, "Database restore is in progress"));
     }
     let epoch = control.epoch.clone().unwrap_or_else(|| shared.epoch());
-    let _gate = shared.database_gate.read().unwrap();
-    shared.check_epoch(&epoch)?;
+    let _gate = shared.enter_request(&epoch)?;
     match request {
         Request::Hello { .. } => Ok(Reply::Hello(Hello {
             protocol_version: PROTOCOL_VERSION,
@@ -748,8 +694,7 @@ pub fn execute(
                     if let Some(reason)=reason{status.error=Some(error(ErrorCode::PrecisionUnavailable,reason));}
                     Ok(None)
                 })();
-                let epoch_guard=shared.epoch.read().unwrap();
-                if *epoch_guard==epoch { let mut status=shared.srum_status.lock().unwrap();status.last_run_ms=Some(crate::win::now_ms());status.state=match &result{Ok(_)=>JobState::Succeeded,Err(e)if e.code==ErrorCode::Cancelled=>JobState::Cancelled,Err(_)=>JobState::Failed};if let Err(e)=&result{status.error=Some(e.clone());} }
+                shared.finish_srum(&epoch, &result);
                 result
             })?;
             jobs.srum_status.lock().unwrap().job_id = Some(accepted.job_id);
@@ -901,123 +846,4 @@ pub fn execute(
             Ok(Reply::Ack)
         }
     }
-}
-
-fn validate_boundary(request: &Request) -> Result<(), ApiError> {
-    let ids = |values: &[Id]| {
-        if values.len() > MAX_BATCH_IDS || values.iter().any(|id| *id <= 0) {
-            Err(error(
-                ErrorCode::InvalidArgument,
-                "Invalid identity collection",
-            ))
-        } else {
-            Ok(())
-        }
-    };
-    let networks = |selection: &NetworkSelection| {
-        if let NetworkSelection::Selected { ids: values, .. } = selection {
-            ids(values)
-        } else {
-            Ok(())
-        }
-    };
-    let query = |search: &str, sort: &[Sort], page: &PageRequest| {
-        crate::framing::page(page)?;
-        if search.len() > 1024 || sort.len() > 8 {
-            Err(error(
-                ErrorCode::InvalidArgument,
-                "Query exceeds boundary limits",
-            ))
-        } else {
-            Ok(())
-        }
-    };
-    match request {
-        Request::ConnectionRoute {
-            connection_id,
-            service_epoch,
-        } if *connection_id == 0 || service_epoch.is_empty() => {
-            return Err(error(
-                ErrorCode::InvalidArgument,
-                "Connection id and service epoch are required",
-            ));
-        }
-        Request::ConnectionsLive(v) => {
-            ids(&v.app_ids)?;
-            networks(&v.networks)?;
-            query(&v.search, &v.sort, &v.page)?;
-            if v.states.len() > 14 {
-                return Err(error(
-                    ErrorCode::InvalidArgument,
-                    "Too many connection states",
-                ));
-            }
-        }
-        Request::PortsLocal(v) => {
-            ids(&v.app_ids)?;
-            query(&v.search, &v.sort, &v.page)?;
-        }
-        Request::HostsHistory(v) => {
-            crate::framing::validate_filter(&v.traffic)?;
-            query(&v.search, &v.sort, &v.page)?;
-            if v.range.start_ms < 0 || v.range.end_ms <= v.range.start_ms {
-                return Err(error(
-                    ErrorCode::InvalidArgument,
-                    "Invalid host history range",
-                ));
-            }
-        }
-        Request::DevicesList(v) => {
-            networks(&v.networks)?;
-            query(&v.search, &v.sort, &v.page)?;
-        }
-        Request::DevicesMerge {
-            keep_id,
-            remove_ids,
-        } => {
-            ids(remove_ids)?;
-            if *keep_id <= 0 || remove_ids.contains(keep_id) {
-                return Err(error(
-                    ErrorCode::InvalidArgument,
-                    "Invalid device merge identities",
-                ));
-            }
-        }
-        Request::DevicesUpdate { id, label, .. } => {
-            if *id <= 0 || label.len() > 256 || label.contains('\0') {
-                return Err(error(
-                    ErrorCode::InvalidArgument,
-                    "Invalid device label or identity",
-                ));
-            }
-        }
-        Request::NotificationsList(v) => {
-            crate::framing::page(&v.page)?;
-            if v.kinds.len() > 7 {
-                return Err(error(
-                    ErrorCode::InvalidArgument,
-                    "Too many notification kinds",
-                ));
-            }
-        }
-        Request::NotificationsMarkRead { selection, .. }
-        | Request::NotificationsDismiss { selection } => match selection {
-            NotificationSelection::Ids { ids: values } => ids(values)?,
-            NotificationSelection::Matching { kinds, .. } => {
-                if kinds.len() > 7 {
-                    return Err(error(
-                        ErrorCode::InvalidArgument,
-                        "Too many notification kinds",
-                    ));
-                }
-            }
-        },
-        Request::HistoryExport { columns, .. } => {
-            if columns.len() > 10 {
-                return Err(error(ErrorCode::InvalidArgument, "Too many export columns"));
-            }
-        }
-        _ => {}
-    }
-    Ok(())
 }

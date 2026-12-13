@@ -1,0 +1,10 @@
+pub(crate) mod apps;
+pub(crate) mod connections;
+pub(crate) mod detail;
+pub(crate) mod devices;
+pub(crate) mod firewall;
+pub(crate) mod history;
+pub(crate) mod notifications;
+pub(crate) mod overview;
+pub(crate) mod rules;
+pub(crate) mod settings;

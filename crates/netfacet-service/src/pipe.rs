@@ -305,10 +305,14 @@ impl Server {
             trusted_app,
         })
     }
-    pub fn run(&mut self, shared: Arc<Shared>) -> Result<()> {
+    pub(crate) fn run(
+        &mut self,
+        shared: Arc<Shared>,
+        mut stopping: impl FnMut() -> bool,
+    ) -> Result<()> {
         let mut clients = Vec::<std::thread::JoinHandle<()>>::new();
         let mut listener = self.first.take().expect("first pipe instance");
-        while !shared.stop.load(Ordering::Acquire) {
+        while !stopping() {
             let connected = event()?;
             let mut ov = OVERLAPPED {
                 hEvent: connected.0,
@@ -326,7 +330,8 @@ impl Server {
                         }
                         break;
                     }
-                    if shared.stop.load(Ordering::Acquire) {
+                    // Reap the pending OVERLAPPED before leaving on either SCM stop or worker loss.
+                    if stopping() {
                         unsafe {
                             let _ = CancelIoEx(listener.0, Some(&ov));
                             let mut n = 0;
@@ -337,7 +342,7 @@ impl Server {
                 },
                 Err(e) => return Err(e),
             }
-            if shared.stop.load(Ordering::Acquire) {
+            if stopping() {
                 break;
             }
             clients.retain(|t| !t.is_finished());
@@ -598,47 +603,20 @@ fn client(
                         )?;
                         continue;
                     }
-                    if let Err(e) = shared.validate_networks(&query.traffic) {
-                        respond(handle.0, message.request_id, Err(e))?;
-                        continue;
-                    }
-                    let ring = shared.ring.lock().unwrap();
-                    let epoch = shared.epoch();
-                    let rules_guard = shared.rules.read().unwrap();
-                    let rules = rules_guard.clone();
-                    let id = shared.next_subscription.fetch_add(1, Ordering::Relaxed);
-                    let now = now_ms();
-                    let cutoff = now - i64::from(query.window_seconds) * 1000;
-                    let snapshot = ring.snapshot_detailed_between(cutoff, now);
-                    let next = ring.latest().map_or(1, |s| s.seq + 1);
-                    let sub = Arc::new(std::sync::Mutex::new(live::Subscription::new(
-                        id,
-                        query.clone(),
-                        rules.revision(),
-                        epoch.clone(),
-                    )));
-                    sub.lock().unwrap().after_bootstrap(next);
-                    shared
-                        .subscribers
-                        .lock()
-                        .unwrap()
-                        .insert(owner, sub.clone());
-                    drop(rules_guard);
-                    // Bootstrap is a fixed Arc snapshot; newly published frames enter the bounded live queue.
-                    let accepted = LiveAccepted {
-                        subscription_id: id,
-                        stream_epoch: epoch.clone(),
-                        next_seq: next,
-                        sample_interval_ms: shared
-                            .settings
-                            .read()
-                            .unwrap()
-                            .collection
-                            .sample_interval_ms,
-                        retained_from_ms: ring.retained_from_ms().unwrap_or(now),
-                        rule_revision: rules.revision(),
+                    let start = match shared.subscribe_live(owner, &query) {
+                        Ok(start) => start,
+                        Err(e) => {
+                            respond(handle.0, message.request_id, Err(e))?;
+                            continue;
+                        }
                     };
-                    drop(ring);
+                    // No runtime locks survive across writes to a potentially slow client.
+                    let accepted = start.accepted;
+                    let id = accepted.subscription_id;
+                    let epoch = accepted.stream_epoch.clone();
+                    let sub = start.subscriber;
+                    let rules = start.rules;
+                    let snapshot = start.snapshot;
                     respond(handle.0, message.request_id, Ok(Reply::Live(accepted)))?;
                     // Bound each bootstrap block by encoded size; only one block is resident on the wire.
                     let mut chunk = Vec::new();

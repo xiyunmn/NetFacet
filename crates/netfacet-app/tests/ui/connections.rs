@@ -484,6 +484,15 @@ fn connections_atomic_dual_source_protocol_sort_truncation_and_path_evidence(
             },
             host_label: None,
         };
+        let duplicate = || PipeEvent::ConnectionsLoaded {
+            query_seq: gen1,
+            result: Ok(Page {
+                snapshot_id: "duplicate".into(),
+                as_of_ms: 2,
+                rows: Vec::new(),
+                next_cursor: None,
+            }),
+        };
         app.update(cx, |this, cx| {
             this.apply_pipe_event(
                 PipeEvent::ConnectionsLoaded {
@@ -497,6 +506,7 @@ fn connections_atomic_dual_source_protocol_sort_truncation_and_path_evidence(
                 },
                 cx,
             );
+            this.apply_pipe_event(duplicate(), cx);
             this.apply_pipe_event(
                 PipeEvent::PageLimitReached {
                     query_seq: gen1,
@@ -531,6 +541,12 @@ fn connections_atomic_dual_source_protocol_sort_truncation_and_path_evidence(
         assert!(app.read(cx).vm.data.ports_error.is_some());
         assert_eq!(app.read(cx).vm.data.connections_truncated_rows, Some(200));
         assert!(window.try_find("conn-truncation-notice").is_some());
+
+        // A completed generation cannot accept another half of the same snapshot.
+        app.update(cx, |this, cx| {
+            this.apply_pipe_event(duplicate(), cx);
+        });
+        assert_eq!(app.read(cx).vm.data.connections.len(), 1);
 
         // Client-side search and Protocol sort on Active must NOT emit extra IPC refetches,
         // and Protocol sort column must not mark State column sorted.

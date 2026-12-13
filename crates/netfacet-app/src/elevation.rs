@@ -192,33 +192,7 @@ pub fn is_valid_uac_pipe_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-/// Exact mirror of `netfacet-service::dispatch::requires_admin`.
-pub fn request_requires_admin(request: &Request) -> bool {
-    matches!(
-        request,
-        Request::RulesUpsert { .. }
-            | Request::RulesDelete { .. }
-            | Request::RulesPatchApps { .. }
-            | Request::FirewallUpsert { .. }
-            | Request::FirewallDelete { .. }
-            | Request::FirewallSetEnabled { .. }
-            | Request::FirewallSetManagement { .. }
-            | Request::FirewallDisableAll { .. }
-            | Request::FirewallDeleteAll { .. }
-            | Request::DevicesScan(_)
-            | Request::DevicesUpdate { .. }
-            | Request::DevicesRemove { .. }
-            | Request::DevicesMerge { .. }
-            | Request::SettingsUpdate { .. }
-            | Request::SettingsReset { .. }
-            | Request::SettingsRetryStorage
-            | Request::SrumImport
-            | Request::StorageBackup
-            | Request::StorageRestoreBegin { .. }
-            | Request::StorageRestoreWrite { .. }
-            | Request::StorageRestoreCommit { .. }
-    )
-}
+pub use netfacet_protocol::validation::requires_admin as request_requires_admin;
 
 /// Admin requests that spawn a service-side job bound to the caller's pipe (`DisconnectPolicy::Cancel`).
 pub fn request_starts_admin_job(request: &Request) -> bool {

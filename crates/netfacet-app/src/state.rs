@@ -2445,8 +2445,7 @@ pub struct DataSnapshot {
     pub networks: Vec<NetworkRow>,
     pub connections: Vec<ConnectionRow>,
     pub connections_snapshot_epoch: Option<String>,
-    pub connections_query_seq: u64,
-    pub connections_loading: bool,
+    pub(crate) realtime: crate::features::connections::RealtimeRefresh,
     pub connections_error: Option<String>,
     pub connections_truncated_rows: Option<usize>,
     pub hosts: Vec<HostRow>,
@@ -2463,8 +2462,6 @@ pub struct DataSnapshot {
     pub detail_hosts_error: Option<String>,
     pub detail_hosts_truncated_rows: Option<usize>,
     pub ports: Vec<PortRow>,
-    pub ports_query_seq: u64,
-    pub ports_loading: bool,
     pub ports_error: Option<String>,
     pub ports_truncated_rows: Option<usize>,
     pub firewall_rules: Vec<FirewallRow>,
@@ -2491,12 +2488,8 @@ pub struct DataSnapshot {
     pub srum_error: Option<String>,
     pub history_timezone: Option<crate::timezone::HistoryTimeZone>,
     pub history_query_seq: u64,
-    pub history_pending_parts: u8,
     pub history_loading: bool,
     pub history_error: Option<String>,
-    pub history_staging_trend: Option<HistoryResult>,
-    pub history_staging_composition: Option<HistoryResult>,
-    pub history_staging_calendar: Option<HistoryResult>,
     pub history_trend: Option<HistoryResult>,
     pub history_composition: Option<HistoryResult>,
     pub history_calendar: Option<HistoryResult>,
@@ -2781,8 +2774,7 @@ impl DataSnapshot {
             networks: Vec::new(),
             connections: Vec::new(),
             connections_snapshot_epoch: None,
-            connections_query_seq: 0,
-            connections_loading: false,
+            realtime: Default::default(),
             connections_error: None,
             connections_truncated_rows: None,
             hosts: Vec::new(),
@@ -2799,8 +2791,6 @@ impl DataSnapshot {
             detail_hosts_error: None,
             detail_hosts_truncated_rows: None,
             ports: Vec::new(),
-            ports_query_seq: 0,
-            ports_loading: false,
             ports_error: None,
             ports_truncated_rows: None,
             firewall_rules: Vec::new(),
@@ -2827,12 +2817,8 @@ impl DataSnapshot {
             srum_error: None,
             history_timezone: None,
             history_query_seq: 0,
-            history_pending_parts: 0,
             history_loading: false,
             history_error: None,
-            history_staging_trend: None,
-            history_staging_composition: None,
-            history_staging_calendar: None,
             history_trend: None,
             history_composition: None,
             history_calendar: None,
@@ -2923,8 +2909,7 @@ impl DataSnapshot {
             networks: Vec::new(),
             connections: Vec::new(),
             connections_snapshot_epoch: Some("mock-epoch-1".into()),
-            connections_query_seq: 0,
-            connections_loading: false,
+            realtime: Default::default(),
             connections_error: None,
             connections_truncated_rows: None,
             hosts: Vec::new(),
@@ -2941,8 +2926,6 @@ impl DataSnapshot {
             detail_hosts_error: None,
             detail_hosts_truncated_rows: None,
             ports: Vec::new(),
-            ports_query_seq: 0,
-            ports_loading: false,
             ports_error: None,
             ports_truncated_rows: None,
             firewall_rules: Vec::new(),
@@ -2969,12 +2952,8 @@ impl DataSnapshot {
             srum_error: None,
             history_timezone: None,
             history_query_seq: 0,
-            history_pending_parts: 0,
             history_loading: false,
             history_error: None,
-            history_staging_trend: None,
-            history_staging_composition: None,
-            history_staging_calendar: None,
             history_trend: None,
             history_composition: None,
             history_calendar: None,
@@ -3500,16 +3479,28 @@ impl DataSnapshot {
             .collect()
     }
 
-    /// Explicitly clears all cached Overview, History, and Apps snapshots whose
-    /// denominators or attribution depend on effective SSOT rules so stale snapshots are NEVER
-    /// mixed with updated rule labels even when no live subscription is active.
-    pub fn invalidate_rule_dependent_snapshots(&mut self) {
+    pub(crate) fn clear_overview_snapshots(&mut self) {
         self.overview_trend = None;
         self.overview_trend_key = None;
         self.overview_composition = None;
         self.overview_composition_key = None;
         self.overview_pending_key = None;
         self.overview_pending_parts = 0;
+    }
+
+    pub(crate) fn clear_history_sections(&mut self) {
+        self.history_sections.clear_all();
+        self.history_section_loading.clear();
+        self.history_section_errors.clear();
+        self.history_loading = false;
+        self.history_fetched_at = None;
+    }
+
+    /// Explicitly clears all cached Overview, History, and Apps snapshots whose
+    /// denominators or attribution depend on effective SSOT rules so stale snapshots are NEVER
+    /// mixed with updated rule labels even when no live subscription is active.
+    pub fn invalidate_rule_dependent_snapshots(&mut self) {
+        self.clear_overview_snapshots();
         self.overview_error = None;
         self.clear_detail_hosts();
         if self
@@ -3523,19 +3514,11 @@ impl DataSnapshot {
         {
             self.release_live_snapshot();
         }
-        self.history_sections.clear_all();
-        self.history_section_loading.clear();
-        self.history_section_errors.clear();
+        self.clear_history_sections();
         self.history_trend = None;
         self.history_composition = None;
         self.history_calendar = None;
-        self.history_staging_trend = None;
-        self.history_staging_composition = None;
-        self.history_staging_calendar = None;
-        self.history_pending_parts = 0;
-        self.history_loading = false;
         self.history_error = None;
-        self.history_fetched_at = None;
         self.apps_bind_key = None;
         self.apps_loading = false;
         self.apps_proxy_loading = false;

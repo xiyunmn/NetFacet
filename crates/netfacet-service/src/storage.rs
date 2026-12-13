@@ -6,7 +6,7 @@ use std::{
     collections::HashMap,
     path::PathBuf,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Weak,
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, SyncSender},
     },
@@ -107,6 +107,25 @@ enum QueryCommand {
     Reopen(SyncSender<()>),
     Release(u64),
 }
+
+fn query_stopped() -> ApiError {
+    error(ErrorCode::StorageUnavailable, "Read worker stopped")
+}
+
+fn query_send_error(err: mpsc::TrySendError<QueryCommand>, full: &str) -> ApiError {
+    match err {
+        mpsc::TrySendError::Full(_) => error(ErrorCode::Busy, full),
+        mpsc::TrySendError::Disconnected(_) => query_stopped(),
+    }
+}
+
+fn query_reply_error(err: mpsc::RecvTimeoutError, deadline: &str) -> ApiError {
+    match err {
+        mpsc::RecvTimeoutError::Timeout => error(ErrorCode::Busy, deadline),
+        mpsc::RecvTimeoutError::Disconnected => query_stopped(),
+    }
+}
+
 pub struct Seed {
     pub usage: Vec<UsageRow>,
     pub hosts: Vec<HostUsage>,
@@ -192,6 +211,7 @@ pub struct Storage {
     pub recovered: Arc<Mutex<Option<Seed>>>,
     pub started: Instant,
     queries: SyncSender<QueryCommand>,
+    query_worker: Weak<()>,
     pub path: PathBuf,
     pub readers: Arc<Mutex<()>>,
     pub notification_version: Arc<std::sync::atomic::AtomicU64>,
@@ -777,6 +797,10 @@ fn seed(store: &Store, now: i64) -> netfacet_core::Result<Seed> {
     })
 }
 impl Storage {
+    pub(crate) fn query_worker_finished(&self) -> bool {
+        self.query_worker.strong_count() == 0
+    }
+
     pub fn start(
         path: PathBuf,
         time_zone: String,
@@ -789,6 +813,8 @@ impl Storage {
         let (batches, batch_rx) = mpsc::sync_channel(1);
         let (ready_tx, ready) = mpsc::sync_channel(1);
         let (queries, query_rx) = mpsc::sync_channel(2);
+        let query_lifetime = Arc::new(());
+        let query_worker = Arc::downgrade(&query_lifetime);
         let query_stop = Arc::new(AtomicBool::new(false));
         let status = Arc::new(Mutex::new(Status::default()));
         let state = status.clone();
@@ -842,6 +868,8 @@ impl Storage {
                 })
                 .unwrap_or_default();
             let query_join = std::thread::spawn(move || {
+                // The writer owns the join handle. Only this thread keeps the token alive.
+                let _lifetime = query_lifetime;
                 query_loop(
                     query_path,
                     query_rx,
@@ -1117,11 +1145,11 @@ impl Storage {
                         let result = (|| {
                             prepared.suspend_firewall_intents()?;
                             let (ack, closed) = mpsc::sync_channel(1);
-                            query_sender.send(QueryCommand::Reopen(ack)).map_err(|_| {
-                                error(ErrorCode::StorageUnavailable, "Read worker stopped")
-                            })?;
-                            closed.recv_timeout(Duration::from_secs(6)).map_err(|_| {
-                                error(ErrorCode::Busy, "Read connections did not close")
+                            query_sender
+                                .send(QueryCommand::Reopen(ack))
+                                .map_err(|_| query_stopped())?;
+                            closed.recv_timeout(Duration::from_secs(6)).map_err(|e| {
+                                query_reply_error(e, "Read connections did not close")
                             })?;
                             if let Some(s) = store.as_ref() {
                                 let busy: i64 = s
@@ -1219,10 +1247,12 @@ impl Storage {
                     }
                     Command::Stop => break,
                     Command::Release(owner) => {
-                        if query_sender.try_send(QueryCommand::Release(owner)).is_err() {
-                            crate::service::log(
+                        if let Err(e) = query_sender.try_send(QueryCommand::Release(owner)) {
+                            let failure = query_send_error(
+                                e,
                                 "History release queue full; snapshot lease remains bounded to 10 seconds",
                             );
+                            crate::service::log(&failure.message);
                         }
                     }
                     Command::Register {
@@ -1395,18 +1425,21 @@ impl Storage {
                                 reply,
                                 control,
                             };
-                            if let Err(
-                                mpsc::TrySendError::Full(QueryCommand::Request { reply, .. })
-                                | mpsc::TrySendError::Disconnected(QueryCommand::Request {
-                                    reply,
-                                    ..
-                                }),
-                            ) = query_sender.try_send(command)
-                            {
-                                let _ = reply.send(Err(error(
-                                    ErrorCode::Busy,
-                                    "History query queue is full",
-                                )));
+                            match query_sender.try_send(command) {
+                                Err(mpsc::TrySendError::Full(QueryCommand::Request {
+                                    reply, ..
+                                })) => {
+                                    let _ = reply.send(Err(error(
+                                        ErrorCode::Busy,
+                                        "History query queue is full",
+                                    )));
+                                }
+                                Err(mpsc::TrySendError::Disconnected(QueryCommand::Request {
+                                    reply, ..
+                                })) => {
+                                    let _ = reply.send(Err(query_stopped()));
+                                }
+                                _ => {}
                             }
                             continue;
                         }
@@ -1450,6 +1483,7 @@ impl Storage {
                 recovered,
                 started,
                 queries,
+                query_worker,
                 path: storage_path,
                 readers,
                 notification_version,
@@ -1482,10 +1516,10 @@ impl Storage {
                     reply,
                     control: control.clone(),
                 })
-                .map_err(|_| error(ErrorCode::Busy, "Read query queue full"))?;
+                .map_err(|e| query_send_error(e, "Read query queue full"))?;
             return rx
                 .recv_timeout(QUERY_TIMEOUT + Duration::from_secs(1))
-                .map_err(|_| error(ErrorCode::Busy, "Read worker deadline"))?;
+                .map_err(|e| query_reply_error(e, "Read worker deadline"))?;
         }
         self.commands
             .try_send(Command::Request {
@@ -1516,9 +1550,9 @@ impl Storage {
                     let _ = tx.send(result);
                 }),
             })
-            .map_err(|_| error(ErrorCode::Busy, "Read query queue full"))?;
+            .map_err(|e| query_send_error(e, "Read query queue full"))?;
         rx.recv_timeout(QUERY_TIMEOUT + Duration::from_secs(1))
-            .map_err(|_| error(ErrorCode::Busy, "Read worker deadline"))?
+            .map_err(|e| query_reply_error(e, "Read worker deadline"))?
     }
     pub fn reserve_history_export(
         &self,
@@ -1532,9 +1566,9 @@ impl Storage {
                 query_id,
                 reply,
             })
-            .map_err(|_| error(ErrorCode::Busy, "Export reservation queue full"))?;
+            .map_err(|e| query_send_error(e, "Export reservation queue full"))?;
         rx.recv_timeout(QUERY_TIMEOUT + Duration::from_secs(1))
-            .map_err(|_| error(ErrorCode::Busy, "Export reservation deadline"))?
+            .map_err(|e| query_reply_error(e, "Export reservation deadline"))?
     }
     pub fn release_history_page(&self, owner: u64, query_id: String) -> Result<(), ApiError> {
         let (reply, rx) = mpsc::sync_channel(1);
@@ -1544,9 +1578,9 @@ impl Storage {
                 query_id,
                 reply,
             })
-            .map_err(|_| error(ErrorCode::Busy, "Read query queue full"))?;
+            .map_err(|e| query_send_error(e, "Read query queue full"))?;
         rx.recv_timeout(QUERY_TIMEOUT + Duration::from_secs(1))
-            .map_err(|_| error(ErrorCode::Busy, "Read worker deadline"))?
+            .map_err(|e| query_reply_error(e, "Read worker deadline"))?
     }
     pub fn export_history(
         &self,
@@ -2185,6 +2219,45 @@ mod integration_tests {
             crate::win::now_ms()
         ))
     }
+
+    #[test]
+    fn query_worker_exit_is_visible_while_writer_is_running() {
+        let path = fixture("query-exit");
+        let (storage, ready, writer) = Storage::start(path.clone(), "UTC".into());
+        ready.recv().unwrap().unwrap();
+        assert!(!storage.query_worker_finished());
+        storage.queries.send(QueryCommand::Stop).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !storage.query_worker_finished() && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert!(storage.query_worker_finished());
+        assert!(!writer.is_finished());
+        assert_eq!(
+            storage.read(Default::default(), |_| Ok(())).unwrap_err().code,
+            ErrorCode::StorageUnavailable
+        );
+        storage.commands.send(Command::Stop).unwrap();
+        writer.join().unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn query_worker_pressure_and_disconnect_have_distinct_errors() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        tx.try_send(QueryCommand::Release(1)).unwrap();
+        let send = || query_send_error(tx.try_send(QueryCommand::Release(2)).unwrap_err(), "full");
+        assert_eq!(send().code, ErrorCode::Busy);
+        drop(rx);
+        assert_eq!(send().code, ErrorCode::StorageUnavailable);
+
+        let (reply, result) = mpsc::sync_channel::<()>(1);
+        let wait = || query_reply_error(result.recv_timeout(Duration::ZERO).unwrap_err(), "timeout");
+        assert_eq!(wait().code, ErrorCode::Busy);
+        drop(reply);
+        assert_eq!(wait().code, ErrorCode::StorageUnavailable);
+    }
+
     #[test]
     fn reused_srum_reader_observes_cutoff_committed_after_its_first_query() {
         let path = fixture("late-cutoff");

@@ -414,7 +414,7 @@ impl ConnActiveDelegate {
                 .or(vm.data.ports_error.as_ref())
             {
                 format!("实时连接查询异常：{err}")
-            } else if (vm.data.connections_loading || vm.data.ports_loading) && no_raw_rows {
+            } else if vm.data.realtime.is_loading() && no_raw_rows {
                 "正在获取实时连接与本地端口快照…".into()
             } else if no_raw_rows {
                 "当前暂无活动连接或本地监听端口".into()
@@ -1279,7 +1279,7 @@ pub fn render_connections_page<V: 'static>(
     let is_refreshing = vm.data.mode == BackendMode::LiveService
         && vm.data.connection.is_connected()
         && match subtab {
-            ConnectionsSubTab::Active => vm.data.connections_loading || vm.data.ports_loading,
+            ConnectionsSubTab::Active => vm.data.realtime.is_loading(),
             ConnectionsSubTab::Hosts => vm.data.hosts_loading,
         };
 
