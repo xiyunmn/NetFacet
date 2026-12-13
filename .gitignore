@@ -1,0 +1,13 @@
+/target
+/.local/
+/docs/
+/AGENTS.md
+**/*.rs.bk
+*.pdb
+*.orig
+*.db
+*.db-wal
+*.db-shm
+*.log
+.DS_Store
+Thumbs.db

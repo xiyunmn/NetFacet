@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">
+  <title>NetFacet</title>
+  <path fill="none" stroke="#118da8" stroke-width="1.65" d="M4 8a9 9 0 0 1 16 0M4 16a9 9 0 0 0 16 0"/>
+  <path fill="#074b9a" d="M2.5 7L8 6 7 16 2 19Q.7 19.6 1 18Z"/>
+  <path fill="#009869" d="M16.7 8.2L22 5Q23.4 4.4 23 6L21.6 17 15.7 19Z"/>
+  <path fill="#0964cc" d="M2.5 7L6 5Q7.5 4 9.2 5.6L21.6 17 18 19Q16.7 20 15 18.5Z"/>
+  <path fill="#22b8ef" d="M2.5 7L6 5Q7.5 4 9.2 5.6L16 12 14.9 18.5Z"/>
+  <path fill="#53db93" d="M16 12L21.6 17 18 19Q16.7 20 15 18.5Z"/>
+  <circle cx="14.2" cy="3.3" r="2" fill="#11b775"/>
+  <circle cx="9.8" cy="20.7" r="2" fill="#1264ce"/>
+</svg>

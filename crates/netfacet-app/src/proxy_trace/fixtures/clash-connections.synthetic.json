@@ -1,0 +1,1017 @@
+{
+  "provenance": "Synthetic from fixed source serializers. System and expected fields are fixture envelope only. No live observations.",
+  "sources": {
+    "mihomo": [
+      "https://github.com/MetaCubeX/mihomo/blob/v1.19.34/constant/metadata.go#L189-L221",
+      "https://github.com/MetaCubeX/mihomo/blob/v1.19.34/tunnel/statistic/tracker.go#L119-L151"
+    ],
+    "classic": [
+      "https://proxy.golang.org/github.com/%21dreamacro/clash/@v/v1.18.0.zip",
+      "https://github.com/BackupTime/clash/blob/c7e34bdc1171cf749a658b4cd805de54fdc3d97d/constant/metadata.go#L64-L78"
+    ],
+    "concord": [
+      "https://github.com/concord-net/concord/blob/17a674fd447ccfc211b8e7862edd155ba9017f4a/crates/controller/src/shapes.rs#L444-L558"
+    ],
+    "sing": [
+      "https://github.com/SagerNet/sing-box/blob/v1.14.9/experimental/clashapi/connections.go#L32-L104",
+      "https://github.com/SagerNet/sing-box/blob/v1.14.9/route/route.go#L576-L589"
+    ],
+    "hiddify": [
+      "https://github.com/hiddify/hiddify-sing-box/blob/e4ec26bfb0fc0f2ff189612326e26070e8abe815/experimental/clashapi/trafficontrol/tracker.go#L44-L92"
+    ],
+    "clash-rs": [
+      "https://github.com/Watfaq/clash-rs/blob/e9820d3b296c9a2db4419c90b31080a1b8fc5561/clash-lib/src/session.rs#L492-L524",
+      "https://github.com/Watfaq/clash-rs/blob/e9820d3b296c9a2db4419c90b31080a1b8fc5561/clash-lib/src/app/dispatcher/statistics_manager.rs#L55-L77",
+      "https://github.com/Watfaq/clash-rs/blob/e9820d3b296c9a2db4419c90b31080a1b8fc5561/clash-lib/src/app/api/runner.rs#L217-L259"
+    ]
+  },
+  "cases": [
+    {
+      "id": "mihomo-local",
+      "shape": "mihomo",
+      "system": {
+        "source": [
+          "127.0.0.1",
+          54231
+        ],
+        "peer": [
+          "127.0.0.1",
+          7890
+        ],
+        "peer_kind": "local_proxy",
+        "network": "tcp",
+        "owner_matches": false,
+        "snapshot_at_ms": 1767323046000,
+        "observed_from_ms": 1767323046000,
+        "response_at_ms": 1767323046250,
+        "now_ms": 1767323046250
+      },
+      "response": {
+        "downloadTotal": 50,
+        "uploadTotal": 110,
+        "connections": [
+          {
+            "id": "65dde08c-439e-4a68-93a4-e651373d0c3d",
+            "metadata": {
+              "network": "tcp",
+              "type": "Socks5",
+              "sourceIP": "127.0.0.1",
+              "sourcePort": "54231",
+              "destinationIP": "",
+              "destinationPort": "443",
+              "inboundIP": "127.0.0.1",
+              "inboundPort": "7890",
+              "inboundName": "mixed",
+              "inboundUser": "",
+              "host": "origin.example",
+              "dnsMode": "normal",
+              "sourceGeoIP": null,
+              "destinationGeoIP": null,
+              "sourceIPASN": "",
+              "destinationIPASN": "",
+              "uid": 0,
+              "process": "Example.exe",
+              "processPath": "C:/Synthetic/Example.exe",
+              "specialProxy": "",
+              "specialRules": "",
+              "remoteDestination": "203.0.113.20",
+              "dscp": 0,
+              "sniffHost": ""
+            },
+            "upload": 110,
+            "download": 50,
+            "start": "2026-01-02T03:04:05.123Z",
+            "chains": [
+              "edge",
+              "pick"
+            ],
+            "rule": "DomainSuffix",
+            "rulePayload": "example",
+            "providerChains": [
+              "fixture-provider"
+            ]
+          }
+        ],
+        "memory": 0
+      },
+      "expected": "matched"
+    },
+    {
+      "id": "concord-local",
+      "shape": "concord",
+      "system": {
+        "source": [
+          "127.0.0.1",
+          54231
+        ],
+        "peer": [
+          "127.0.0.1",
+          7890
+        ],
+        "peer_kind": "local_proxy",
+        "network": "tcp",
+        "owner_matches": false,
+        "snapshot_at_ms": 1767323046000,
+        "observed_from_ms": 1767323046000,
+        "response_at_ms": 1767323046250,
+        "now_ms": 1767323046250
+      },
+      "response": {
+        "downloadTotal": 50,
+        "uploadTotal": 110,
+        "connections": [
+          {
+            "id": "41",
+            "metadata": {
+              "network": "tcp",
+              "type": "Socks5",
+              "sourceIP": "127.0.0.1",
+              "sourcePort": "54231",
+              "destinationIP": "",
+              "destinationPort": "443",
+              "inboundIP": "127.0.0.1",
+              "inboundPort": "7890",
+              "inboundName": "mixed",
+              "inboundUser": "",
+              "host": "origin.example",
+              "dnsMode": "normal",
+              "sourceGeoIP": null,
+              "destinationGeoIP": null,
+              "sourceIPASN": "",
+              "destinationIPASN": "",
+              "uid": 0,
+              "process": "Example.exe",
+              "processPath": "C:/Synthetic/Example.exe",
+              "specialProxy": "",
+              "specialRules": "",
+              "remoteDestination": "203.0.113.20",
+              "dscp": 0,
+              "sniffHost": "",
+              "rematchName": ""
+            },
+            "upload": 110,
+            "download": 50,
+            "start": "2026-01-02T03:04:05.123Z",
+            "chains": [
+              "edge",
+              "pick"
+            ],
+            "rule": "DomainSuffix",
+            "rulePayload": "example",
+            "providerChains": []
+          }
+        ],
+        "memory": 0
+      },
+      "expected": "matched"
+    },
+    {
+      "id": "classic-owner",
+      "shape": "classic",
+      "system": {
+        "source": [
+          "127.0.0.1",
+          54231
+        ],
+        "peer": [
+          "127.0.0.1",
+          7890
+        ],
+        "peer_kind": "local_proxy",
+        "network": "tcp",
+        "owner_matches": true,
+        "snapshot_at_ms": 1767323046000,
+        "observed_from_ms": 1767323046000,
+        "response_at_ms": 1767323046250,
+        "now_ms": 1767323046250
+      },
+      "response": {
+        "downloadTotal": 50,
+        "uploadTotal": 110,
+        "connections": [
+          {
+            "id": "65dde08c-439e-4a68-93a4-e651373d0c3d",
+            "metadata": {
+              "network": "tcp",
+              "type": "Socks5",
+              "sourceIP": "127.0.0.1",
+              "sourcePort": "54231",
+              "destinationPort": "443",
+              "host": "origin.example",
+              "dnsMode": "normal",
+              "processPath": "C:/Synthetic/Example.exe",
+              "specialProxy": "",
+              "destinationIP": ""
+            },
+            "upload": 110,
+            "download": 50,
+            "start": "2026-01-02T03:04:05.123Z",
+            "chains": [
+              "edge",
+              "pick"
+            ],
+            "rule": "DomainSuffix",
+            "rulePayload": "example"
+          }
+        ],
+        "memory": 0
+      },
+      "expected": "matched"
+    },
+    {
+      "id": "classic-wrong-controller",
+      "shape": "classic",
+      "system": {
+        "source": [
+          "127.0.0.1",
+          54231
+        ],
+        "peer": [
+          "127.0.0.1",
+          7890
+        ],
+        "peer_kind": "local_proxy",
+        "network": "tcp",
+        "owner_matches": false,
+        "snapshot_at_ms": 1767323046000,
+        "observed_from_ms": 1767323046000,
+        "response_at_ms": 1767323046250,
+        "now_ms": 1767323046250
+      },
+      "response": {
+        "downloadTotal": 50,
+        "uploadTotal": 110,
+        "connections": [
+          {
+            "id": "65dde08c-439e-4a68-93a4-e651373d0c3d",
+            "metadata": {
+              "network": "tcp",
+              "type": "Socks5",
+              "sourceIP": "127.0.0.1",
+              "sourcePort": "54231",
+              "destinationPort": "443",
+              "host": "origin.example",
+              "dnsMode": "normal",
+              "processPath": "C:/Synthetic/Example.exe",
+              "specialProxy": "",
+              "destinationIP": ""
+            },
+            "upload": 110,
+            "download": 50,
+            "start": "2026-01-02T03:04:05.123Z",
+            "chains": [
+              "edge",
+              "pick"
+            ],
+            "rule": "DomainSuffix",
+            "rulePayload": "example"
+          }
+        ],
+        "memory": 0
+      },
+      "expected": "no_match"
+    },
+    {
+      "id": "sing-owner",
+      "shape": "sing",
+      "system": {
+        "source": [
+          "127.0.0.1",
+          54231
+        ],
+        "peer": [
+          "127.0.0.1",
+          7890
+        ],
+        "peer_kind": "local_proxy",
+        "network": "tcp",
+        "owner_matches": true,
+        "snapshot_at_ms": 1767323046000,
+        "observed_from_ms": 1767323046000,
+        "response_at_ms": 1767323046250,
+        "now_ms": 1767323046250
+      },
+      "response": {
+        "downloadTotal": 50,
+        "uploadTotal": 110,
+        "connections": [
+          {
+            "id": "65dde08c-439e-4a68-93a4-e651373d0c3d",
+            "metadata": {
+              "network": "tcp",
+              "type": "mixed/mixed-in",
+              "sourceIP": "127.0.0.1",
+              "sourcePort": "54231",
+              "destinationIP": "",
+              "destinationPort": "443",
+              "host": "origin.example",
+              "dnsMode": "normal",
+              "processPath": "C:/Synthetic/Example.exe (1000)"
+            },
+            "upload": 110,
+            "download": 50,
+            "start": "2026-01-02T03:04:05.123Z",
+            "chains": [
+              "edge",
+              "pick"
+            ],
+            "rule": "final",
+            "rulePayload": ""
+          }
+        ],
+        "memory": 0
+      },
+      "expected": "matched"
+    },
+    {
+      "id": "sing-wrong-controller",
+      "shape": "sing",
+      "system": {
+        "source": [
+          "127.0.0.1",
+          54231
+        ],
+        "peer": [
+          "127.0.0.1",
+          7890
+        ],
+        "peer_kind": "local_proxy",
+        "network": "tcp",
+        "owner_matches": false,
+        "snapshot_at_ms": 1767323046000,
+        "observed_from_ms": 1767323046000,
+        "response_at_ms": 1767323046250,
+        "now_ms": 1767323046250
+      },
+      "response": {
+        "downloadTotal": 50,
+        "uploadTotal": 110,
+        "connections": [
+          {
+            "id": "65dde08c-439e-4a68-93a4-e651373d0c3d",
+            "metadata": {
+              "network": "tcp",
+              "type": "mixed/mixed-in",
+              "sourceIP": "127.0.0.1",
+              "sourcePort": "54231",
+              "destinationIP": "",
+              "destinationPort": "443",
+              "host": "origin.example",
+              "dnsMode": "normal",
+              "processPath": "C:/Synthetic/Example.exe (1000)"
+            },
+            "upload": 110,
+            "download": 50,
+            "start": "2026-01-02T03:04:05.123Z",
+            "chains": [
+              "edge",
+              "pick"
+            ],
+            "rule": "final",
+            "rulePayload": ""
+          }
+        ],
+        "memory": 0
+      },
+      "expected": "no_match"
+    },
+    {
+      "id": "hiddify-balancer-order",
+      "shape": "hiddify",
+      "system": {
+        "source": [
+          "127.0.0.1",
+          54231
+        ],
+        "peer": [
+          "127.0.0.1",
+          7890
+        ],
+        "peer_kind": "local_proxy",
+        "network": "tcp",
+        "owner_matches": true,
+        "snapshot_at_ms": 1767323046000,
+        "observed_from_ms": 1767323046000,
+        "response_at_ms": 1767323046250,
+        "now_ms": 1767323046250
+      },
+      "response": {
+        "downloadTotal": 50,
+        "uploadTotal": 110,
+        "connections": [
+          {
+            "id": "65dde08c-439e-4a68-93a4-e651373d0c3d",
+            "metadata": {
+              "network": "tcp",
+              "type": "mixed/mixed-in",
+              "sourceIP": "127.0.0.1",
+              "sourcePort": "54231",
+              "destinationIP": "",
+              "destinationPort": "443",
+              "host": "origin.example",
+              "dnsMode": "normal",
+              "processPath": "com.example.synthetic (10501)"
+            },
+            "upload": 110,
+            "download": 50,
+            "start": "2026-01-02T03:04:05.123Z",
+            "chains": [
+              "edge",
+              "balance",
+              "pick"
+            ],
+            "rule": "final",
+            "rulePayload": ""
+          }
+        ],
+        "memory": 0
+      },
+      "expected": "matched"
+    },
+    {
+      "id": "mihomo-fake-ip",
+      "shape": "mihomo",
+      "system": {
+        "source": [
+          "192.0.2.2",
+          54231
+        ],
+        "peer": [
+          "198.18.0.25",
+          443
+        ],
+        "peer_kind": "destination",
+        "network": "tcp",
+        "owner_matches": false,
+        "snapshot_at_ms": 1767323046000,
+        "observed_from_ms": 1767323046000,
+        "response_at_ms": 1767323046250,
+        "now_ms": 1767323046250
+      },
+      "response": {
+        "downloadTotal": 50,
+        "uploadTotal": 110,
+        "connections": [
+          {
+            "id": "65dde08c-439e-4a68-93a4-e651373d0c3d",
+            "metadata": {
+              "network": "tcp",
+              "type": "Tun",
+              "sourceIP": "192.0.2.2",
+              "sourcePort": "54231",
+              "destinationIP": "",
+              "destinationPort": "443",
+              "inboundIP": "",
+              "inboundPort": "0",
+              "inboundName": "mixed",
+              "inboundUser": "",
+              "host": "origin.example",
+              "dnsMode": "fake-ip",
+              "sourceGeoIP": null,
+              "destinationGeoIP": null,
+              "sourceIPASN": "",
+              "destinationIPASN": "",
+              "uid": 0,
+              "process": "Example.exe",
+              "processPath": "C:/Synthetic/Example.exe",
+              "specialProxy": "",
+              "specialRules": "",
+              "remoteDestination": "203.0.113.20",
+              "dscp": 0,
+              "sniffHost": ""
+            },
+            "upload": 110,
+            "download": 50,
+            "start": "2026-01-02T03:04:05.123Z",
+            "chains": [
+              "edge",
+              "pick"
+            ],
+            "rule": "DomainSuffix",
+            "rulePayload": "example"
+          }
+        ],
+        "memory": 0
+      },
+      "expected": "no_match"
+    },
+    {
+      "id": "sing-fake-ip",
+      "shape": "sing",
+      "system": {
+        "source": [
+          "192.0.2.2",
+          54231
+        ],
+        "peer": [
+          "198.18.0.25",
+          443
+        ],
+        "peer_kind": "destination",
+        "network": "tcp",
+        "owner_matches": false,
+        "snapshot_at_ms": 1767323046000,
+        "observed_from_ms": 1767323046000,
+        "response_at_ms": 1767323046250,
+        "now_ms": 1767323046250
+      },
+      "response": {
+        "downloadTotal": 50,
+        "uploadTotal": 110,
+        "connections": [
+          {
+            "id": "65dde08c-439e-4a68-93a4-e651373d0c3d",
+            "metadata": {
+              "network": "tcp",
+              "type": "tun/tun-in",
+              "sourceIP": "192.0.2.2",
+              "sourcePort": "54231",
+              "destinationIP": "",
+              "destinationPort": "443",
+              "host": "origin.example",
+              "dnsMode": "normal",
+              "processPath": "C:/Synthetic/Example.exe (1000)"
+            },
+            "upload": 110,
+            "download": 50,
+            "start": "2026-01-02T03:04:05.123Z",
+            "chains": [
+              "edge",
+              "pick"
+            ],
+            "rule": "final",
+            "rulePayload": ""
+          }
+        ],
+        "memory": 0
+      },
+      "expected": "no_match"
+    },
+    {
+      "id": "sing-explicit-ip-tun",
+      "shape": "sing",
+      "system": {
+        "source": [
+          "192.0.2.2",
+          54231
+        ],
+        "peer": [
+          "203.0.113.20",
+          443
+        ],
+        "peer_kind": "destination",
+        "network": "tcp",
+        "owner_matches": false,
+        "snapshot_at_ms": 1767323046000,
+        "observed_from_ms": 1767323046000,
+        "response_at_ms": 1767323046250,
+        "now_ms": 1767323046250
+      },
+      "response": {
+        "downloadTotal": 50,
+        "uploadTotal": 110,
+        "connections": [
+          {
+            "id": "65dde08c-439e-4a68-93a4-e651373d0c3d",
+            "metadata": {
+              "network": "tcp",
+              "type": "tun/tun-in",
+              "sourceIP": "192.0.2.2",
+              "sourcePort": "54231",
+              "destinationIP": "203.0.113.20",
+              "destinationPort": "443",
+              "host": "",
+              "dnsMode": "normal",
+              "processPath": "C:/Synthetic/Example.exe (1000)"
+            },
+            "upload": 110,
+            "download": 50,
+            "start": "2026-01-02T03:04:05.123Z",
+            "chains": [
+              "edge",
+              "pick"
+            ],
+            "rule": "final",
+            "rulePayload": ""
+          }
+        ],
+        "memory": 0
+      },
+      "expected": "matched"
+    },
+    {
+      "id": "conflicting-inbound-despite-owner",
+      "shape": "mihomo",
+      "system": {
+        "source": [
+          "127.0.0.1",
+          54231
+        ],
+        "peer": [
+          "127.0.0.1",
+          7890
+        ],
+        "peer_kind": "local_proxy",
+        "network": "tcp",
+        "owner_matches": true,
+        "snapshot_at_ms": 1767323046000,
+        "observed_from_ms": 1767323046000,
+        "response_at_ms": 1767323046250,
+        "now_ms": 1767323046250
+      },
+      "response": {
+        "downloadTotal": 50,
+        "uploadTotal": 110,
+        "connections": [
+          {
+            "id": "65dde08c-439e-4a68-93a4-e651373d0c3d",
+            "metadata": {
+              "network": "tcp",
+              "type": "Socks5",
+              "sourceIP": "127.0.0.1",
+              "sourcePort": "54231",
+              "destinationIP": "",
+              "destinationPort": "443",
+              "inboundIP": "127.0.0.1",
+              "inboundPort": "7891",
+              "inboundName": "mixed",
+              "inboundUser": "",
+              "host": "origin.example",
+              "dnsMode": "normal",
+              "sourceGeoIP": null,
+              "destinationGeoIP": null,
+              "sourceIPASN": "",
+              "destinationIPASN": "",
+              "uid": 0,
+              "process": "Example.exe",
+              "processPath": "C:/Synthetic/Example.exe",
+              "specialProxy": "",
+              "specialRules": "",
+              "remoteDestination": "203.0.113.20",
+              "dscp": 0,
+              "sniffHost": ""
+            },
+            "upload": 110,
+            "download": 50,
+            "start": "2026-01-02T03:04:05.123Z",
+            "chains": [
+              "edge",
+              "pick"
+            ],
+            "rule": "DomainSuffix",
+            "rulePayload": "example"
+          }
+        ],
+        "memory": 0
+      },
+      "expected": "no_match"
+    },
+    {
+      "id": "multiple-active-candidates",
+      "shape": "sing",
+      "system": {
+        "source": [
+          "127.0.0.1",
+          54231
+        ],
+        "peer": [
+          "127.0.0.1",
+          7890
+        ],
+        "peer_kind": "local_proxy",
+        "network": "tcp",
+        "owner_matches": true,
+        "snapshot_at_ms": 1767323046000,
+        "observed_from_ms": 1767323046000,
+        "response_at_ms": 1767323046250,
+        "now_ms": 1767323046250
+      },
+      "response": {
+        "downloadTotal": 50,
+        "uploadTotal": 110,
+        "connections": [
+          {
+            "id": "65dde08c-439e-4a68-93a4-e651373d0c3d",
+            "metadata": {
+              "network": "tcp",
+              "type": "mixed/mixed-in",
+              "sourceIP": "127.0.0.1",
+              "sourcePort": "54231",
+              "destinationIP": "",
+              "destinationPort": "443",
+              "host": "origin.example",
+              "dnsMode": "normal",
+              "processPath": "C:/Synthetic/Example.exe (1000)"
+            },
+            "upload": 110,
+            "download": 50,
+            "start": "2026-01-02T03:04:05.123Z",
+            "chains": [
+              "edge",
+              "pick"
+            ],
+            "rule": "final",
+            "rulePayload": ""
+          },
+          {
+            "id": "85dde08c-439e-4a68-93a4-e651373d0c3d",
+            "metadata": {
+              "network": "tcp",
+              "type": "mixed/mixed-in",
+              "sourceIP": "127.0.0.1",
+              "sourcePort": "54231",
+              "destinationIP": "",
+              "destinationPort": "443",
+              "host": "other.example",
+              "dnsMode": "normal",
+              "processPath": "C:/Synthetic/Example.exe (1000)"
+            },
+            "upload": 110,
+            "download": 50,
+            "start": "2026-01-02T03:04:05.123Z",
+            "chains": [
+              "edge",
+              "pick"
+            ],
+            "rule": "final",
+            "rulePayload": ""
+          }
+        ],
+        "memory": 0
+      },
+      "expected": "ambiguous"
+    },
+    {
+      "id": "controller-track-started-after-system-snapshot",
+      "shape": "mihomo",
+      "system": {
+        "source": [
+          "127.0.0.1",
+          54231
+        ],
+        "peer": [
+          "127.0.0.1",
+          7890
+        ],
+        "peer_kind": "local_proxy",
+        "network": "tcp",
+        "owner_matches": true,
+        "snapshot_at_ms": 1767323046000,
+        "observed_from_ms": 1767323046000,
+        "response_at_ms": 1767323046250,
+        "now_ms": 1767323046250
+      },
+      "response": {
+        "downloadTotal": 50,
+        "uploadTotal": 110,
+        "connections": [
+          {
+            "id": "65dde08c-439e-4a68-93a4-e651373d0c3d",
+            "metadata": {
+              "network": "tcp",
+              "type": "Socks5",
+              "sourceIP": "127.0.0.1",
+              "sourcePort": "54231",
+              "destinationIP": "",
+              "destinationPort": "443",
+              "inboundIP": "127.0.0.1",
+              "inboundPort": "7890",
+              "inboundName": "mixed",
+              "inboundUser": "",
+              "host": "origin.example",
+              "dnsMode": "normal",
+              "sourceGeoIP": null,
+              "destinationGeoIP": null,
+              "sourceIPASN": "",
+              "destinationIPASN": "",
+              "uid": 0,
+              "process": "Example.exe",
+              "processPath": "C:/Synthetic/Example.exe",
+              "specialProxy": "",
+              "specialRules": "",
+              "remoteDestination": "203.0.113.20",
+              "dscp": 0,
+              "sniffHost": ""
+            },
+            "upload": 110,
+            "download": 50,
+            "start": "2026-01-02T03:04:06.100Z",
+            "chains": [
+              "edge",
+              "pick"
+            ],
+            "rule": "DomainSuffix",
+            "rulePayload": "example"
+          }
+        ],
+        "memory": 0
+      },
+      "expected": "no_match"
+    },
+    {
+      "id": "stale-system-snapshot",
+      "shape": "mihomo",
+      "system": {
+        "source": [
+          "127.0.0.1",
+          54231
+        ],
+        "peer": [
+          "127.0.0.1",
+          7890
+        ],
+        "peer_kind": "local_proxy",
+        "network": "tcp",
+        "owner_matches": true,
+        "snapshot_at_ms": 1767323046000,
+        "observed_from_ms": 1767323046000,
+        "response_at_ms": 1767323046250,
+        "now_ms": 1767323048501
+      },
+      "response": {
+        "downloadTotal": 50,
+        "uploadTotal": 110,
+        "connections": [
+          {
+            "id": "65dde08c-439e-4a68-93a4-e651373d0c3d",
+            "metadata": {
+              "network": "tcp",
+              "type": "Socks5",
+              "sourceIP": "127.0.0.1",
+              "sourcePort": "54231",
+              "destinationIP": "",
+              "destinationPort": "443",
+              "inboundIP": "127.0.0.1",
+              "inboundPort": "7890",
+              "inboundName": "mixed",
+              "inboundUser": "",
+              "host": "origin.example",
+              "dnsMode": "normal",
+              "sourceGeoIP": null,
+              "destinationGeoIP": null,
+              "sourceIPASN": "",
+              "destinationIPASN": "",
+              "uid": 0,
+              "process": "Example.exe",
+              "processPath": "C:/Synthetic/Example.exe",
+              "specialProxy": "",
+              "specialRules": "",
+              "remoteDestination": "203.0.113.20",
+              "dscp": 0,
+              "sniffHost": ""
+            },
+            "upload": 110,
+            "download": 50,
+            "start": "2026-01-02T03:04:05.123Z",
+            "chains": [
+              "edge",
+              "pick"
+            ],
+            "rule": "DomainSuffix",
+            "rulePayload": "example",
+            "providerChains": [
+              "fixture-provider"
+            ]
+          }
+        ],
+        "memory": 0
+      },
+      "expected": "stale_snapshot"
+    },
+    {
+      "id": "null-connections",
+      "shape": "mihomo",
+      "system": {
+        "source": [
+          "127.0.0.1",
+          54231
+        ],
+        "peer": [
+          "127.0.0.1",
+          7890
+        ],
+        "peer_kind": "local_proxy",
+        "network": "tcp",
+        "owner_matches": false,
+        "snapshot_at_ms": 1767323046000,
+        "observed_from_ms": 1767323046000,
+        "response_at_ms": 1767323046250,
+        "now_ms": 1767323046250
+      },
+      "response": {
+        "downloadTotal": 50,
+        "uploadTotal": 110,
+        "connections": null,
+        "memory": 0
+      },
+      "expected": "no_match"
+    },
+    {
+      "id": "clash-rs-numeric-port-owner",
+      "shape": "clash-rs",
+      "system": {
+        "source": [
+          "127.0.0.1",
+          54231
+        ],
+        "peer": [
+          "127.0.0.1",
+          7890
+        ],
+        "peer_kind": "local_proxy",
+        "network": "tcp",
+        "owner_matches": true,
+        "snapshot_at_ms": 1767323046000,
+        "observed_from_ms": 1767323046000,
+        "response_at_ms": 1767323046250,
+        "now_ms": 1767323046250
+      },
+      "response": {
+        "downloadTotal": 50,
+        "uploadTotal": 110,
+        "connections": [
+          {
+            "id": "65dde08c-439e-4a68-93a4-e651373d0c3d",
+            "metadata": {
+              "network": "Tcp",
+              "type": "Socks5",
+              "sourceIP": "127.0.0.1",
+              "sourcePort": 54231,
+              "destinationIP": "203.0.113.20",
+              "destinationPort": 443,
+              "host": "origin.example",
+              "asn": null,
+              "country": null,
+              "traffic_stats": null
+            },
+            "upload": 110,
+            "download": 50,
+            "start": "2026-01-02T03:04:05.123Z",
+            "chains": [
+              "edge",
+              "pick"
+            ],
+            "rule": "DomainSuffix",
+            "rulePayload": "example"
+          }
+        ],
+        "memory": 0
+      },
+      "expected": "matched"
+    },
+    {
+      "id": "clash-rs-asn-decorated-destination",
+      "shape": "clash-rs",
+      "system": {
+        "source": [
+          "192.0.2.2",
+          54231
+        ],
+        "peer": [
+          "203.0.113.20",
+          443
+        ],
+        "peer_kind": "destination",
+        "network": "tcp",
+        "owner_matches": false,
+        "snapshot_at_ms": 1767323046000,
+        "observed_from_ms": 1767323046000,
+        "response_at_ms": 1767323046250,
+        "now_ms": 1767323046250
+      },
+      "response": {
+        "downloadTotal": 50,
+        "uploadTotal": 110,
+        "connections": [
+          {
+            "id": "65dde08c-439e-4a68-93a4-e651373d0c3d",
+            "metadata": {
+              "network": "Tcp",
+              "type": "Tun",
+              "sourceIP": "192.0.2.2",
+              "sourcePort": 54231,
+              "destinationIP": "203.0.113.20(AS64496)",
+              "destinationPort": 443,
+              "host": "203.0.113.20",
+              "asn": "AS64496",
+              "country": null,
+              "traffic_stats": null
+            },
+            "upload": 110,
+            "download": 50,
+            "start": "2026-01-02T03:04:05.123Z",
+            "chains": [
+              "edge",
+              "pick"
+            ],
+            "rule": "DomainSuffix",
+            "rulePayload": "example"
+          }
+        ],
+        "memory": 0
+      },
+      "expected": "no_match",
+      "expected_with_verified_asn_normalization": "matched"
+    }
+  ]
+}

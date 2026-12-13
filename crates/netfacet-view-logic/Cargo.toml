@@ -1,0 +1,11 @@
+[package]
+name = "netfacet-view-logic"
+description = "Pure Rust frontend view logic and protocol MockBackend for NetFacet"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+netfacet-protocol = { path = "../netfacet-protocol" }
