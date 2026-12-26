@@ -366,15 +366,26 @@ fn srum_explicit_status_coarse_badge_settings_effects_isolated_autostart_and_abo
         window.click(("nav-tab", NavTab::Settings as usize), cx);
         window.render_frame(cx);
         assert_eq!(app.read(cx).vm.view.autostart_status, AutostartStatus::Disabled);
+        assert!(window.try_find("pref-starthidden").is_none());
         window.click("pref-autostart", cx);
         window.render_frame(cx);
         assert!(matches!(
             app.read(cx).vm.view.autostart_status,
             AutostartStatus::Enabled { .. }
         ));
+        assert!(app.read(cx).vm.prefs.autostart_hidden);
+        window.click("pref-starthidden", cx);
+        window.render_frame(cx);
+        assert!(!app.read(cx).vm.prefs.autostart_hidden);
         window.click("pref-autostart", cx);
         window.render_frame(cx);
         assert_eq!(app.read(cx).vm.view.autostart_status, AutostartStatus::Disabled);
+        assert!(window.try_find("pref-starthidden").is_none());
+        window.click("pref-autostart", cx);
+        window.render_frame(cx);
+        assert!(!app.read(cx).vm.prefs.autostart_hidden);
+        window.click("pref-autostart", cx);
+        window.render_frame(cx);
 
         // Overview layout + unified UiScale control
         window.click("pref-ov-stack", cx);

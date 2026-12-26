@@ -6,6 +6,7 @@ use std::{cell::RefCell, path::PathBuf, rc::Rc};
 
 use gpui_kit::QuitMode;
 use netfacet_app::{
+    autostart::AUTOSTART_ARG,
     elevation::ElevatedLaunchContext,
     pipe_client::WakeSignal,
     shell::{DesktopShell, hide_window_to_tray, open_main_window, show_or_restore_window},
@@ -15,6 +16,7 @@ use netfacet_app::{
 
 struct LaunchArgs {
     demo: bool,
+    autostart: bool,
     start_hidden: bool,
     enable_autostart: bool,
     configure_autostart: bool,
@@ -24,12 +26,19 @@ struct LaunchArgs {
     service_smoke_test: bool,
 }
 
+impl LaunchArgs {
+    fn should_start_hidden(&self, prefs: &Preferences) -> bool {
+        self.start_hidden || (self.autostart && prefs.autostart_hidden)
+    }
+}
+
 fn parse_args() -> LaunchArgs {
     parse_args_from(std::env::args().skip(1))
 }
 
 fn parse_args_from(mut args: impl Iterator<Item = String>) -> LaunchArgs {
     let mut demo = false;
+    let mut autostart = false;
     let mut start_hidden = false;
     let mut enable_autostart = false;
     let mut configure_autostart = false;
@@ -45,6 +54,7 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> LaunchArgs {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--demo" => demo = true,
+            AUTOSTART_ARG => autostart = true,
             "--start-hidden" => start_hidden = true,
             "--enable-autostart" => enable_autostart = true,
             "--configure-autostart" => {
@@ -90,6 +100,7 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> LaunchArgs {
     };
     LaunchArgs {
         demo,
+        autostart,
         start_hidden,
         enable_autostart,
         configure_autostart,
@@ -120,7 +131,7 @@ fn main() {
     let mut autostart_ok = true;
     if args.enable_autostart {
         let mut configured = initial_prefs.clone();
-        configured.start_hidden = true;
+        configured.autostart_hidden = true;
         configured.start_with_windows = true;
         let result = netfacet_app::autostart::AutostartController::system_default()
             .enable_with_commit(|| {
@@ -160,7 +171,7 @@ fn main() {
     } else {
         BackendMode::LiveService
     };
-    let start_hidden_requested = args.start_hidden || initial_prefs.start_hidden;
+    let start_hidden_requested = args.should_start_hidden(&initial_prefs);
 
     gpui_kit::application()
         .with_quit_mode(QuitMode::Explicit)
@@ -290,6 +301,24 @@ fn main() {
 #[cfg(test)]
 mod launch_tests {
     use super::*;
+
+    #[test]
+    fn tray_preference_only_applies_to_sign_in() {
+        let mut prefs = Preferences::from_json(r#"{"start_with_windows":true,"start_hidden":false}"#)
+            .unwrap();
+        let login = parse_args_from(["--autostart".to_owned()].into_iter());
+        assert!(login.should_start_hidden(&prefs));
+        for args in [vec![], vec!["--demo"], vec!["--enable-autostart"]] {
+            let launch = parse_args_from(args.into_iter().map(str::to_owned));
+            assert!(!launch.should_start_hidden(&prefs));
+        }
+
+        prefs.autostart_hidden = false;
+        let saved = Preferences::from_json(&prefs.to_json().unwrap()).unwrap();
+        assert!(!login.should_start_hidden(&saved));
+        let explicit = parse_args_from(["--start-hidden".to_owned()].into_iter());
+        assert!(explicit.should_start_hidden(&saved));
+    }
 
     #[test]
     fn installer_configuration_is_explicit_and_does_not_require_a_window() {

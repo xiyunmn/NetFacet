@@ -363,6 +363,38 @@ begin
     WizardForm.FinishedLabel.Caption := '';
 end;
 
+procedure UpdateInteractiveUserAutostart;
+var
+  Sid, RunKey, Command, LegacyCommand, LoginCommand: String;
+begin
+  // HKCU after UAC may address the account that supplied admin credentials.
+  Sid := InteractiveUserSid;
+  if Sid = '' then
+  begin
+    Log('No interactive desktop user identified for sign-in entry maintenance.');
+    Exit;
+  end;
+  RunKey := Sid + '\Software\Microsoft\Windows\CurrentVersion\Run';
+  if not RegQueryStringValue(HKU64, RunKey, 'NetFacet', Command) then
+    Exit;
+  LegacyCommand := '"' + Root + '\' + AppImage + '"';
+  LoginCommand := LegacyCommand + ' --autostart';
+  if IsUninstaller then
+  begin
+    if (CompareText(Command, LegacyCommand) = 0) or (CompareText(Command, LoginCommand) = 0) then
+      if not RegDeleteValue(HKU64, RunKey, 'NetFacet') then
+        Log('Could not remove the interactive user''s NetFacet sign-in entry.');
+  end
+  else if CompareText(Command, LegacyCommand) = 0 then
+  begin
+    if not RegWriteStringValue(HKU64, RunKey, 'NetFacet', LoginCommand) then
+    begin
+      LoginFailed := True;
+      Log('Could not upgrade the interactive user''s NetFacet sign-in entry.');
+    end;
+  end;
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   MessageText: String;
@@ -398,6 +430,8 @@ begin
       Log('Recovery cleanup failed in ' + Recovery + ': ' + GetExceptionMessage);
       CleanupFailed := True;
     end;
+    if Existing then
+      UpdateInteractiveUserAutostart;
     if not WizardSilent then
     begin
       try
@@ -450,33 +484,12 @@ begin
   Result := BeginExclusiveOperation;
 end;
 
-procedure RemoveInteractiveUserAutostart;
-var
-  Sid, RunKey, Command, AppCommand: String;
-begin
-  // HKCU after UAC may address the account that supplied admin credentials.
-  Sid := InteractiveUserSid;
-  if Sid = '' then
-  begin
-    Log('No interactive desktop user identified for sign-in entry cleanup.');
-    Exit;
-  end;
-  RunKey := Sid + '\Software\Microsoft\Windows\CurrentVersion\Run';
-  AppCommand := '"' + Root + '\' + AppImage + '"';
-  if RegQueryStringValue(HKU64, RunKey, 'NetFacet', Command) and
-    (CompareText(Command, AppCommand) = 0) then
-  begin
-    if not RegDeleteValue(HKU64, RunKey, 'NetFacet') then
-      Log('Could not remove the interactive user''s NetFacet sign-in entry.');
-  end;
-end;
-
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   Current, MessageText: String;
 begin
   if CurUninstallStep = usPostUninstall then
-    RemoveInteractiveUserAutostart;
+    UpdateInteractiveUserAutostart;
   if CurUninstallStep <> usUninstall then
     Exit;
   Root := ExpandConstant('{app}');

@@ -82,7 +82,6 @@ fn start_hidden_balanced_first_restore_starts_live_backend_without_manual_reconn
     let handle = cx.open_window(size(px(1280.), px(820.)), |window, cx: &mut Context<Root>| {
         let view = cx.new(|cx| {
             let mut prefs = Preferences::default();
-            prefs.start_hidden = true;
             prefs.tray_low_memory_mode = false;
             let mut app = NetFacetApp::with_preferences_and_mode(
                 prefs,

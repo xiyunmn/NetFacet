@@ -319,7 +319,7 @@ fn build_settings_general_rows<V: 'static>(
             }
             AutostartStatus::EnabledOtherPath { command } => (
                 true,
-                format!("当前指向其他位置（{command}），重新开启可更新为本程序"),
+                format!("启动项路径或参数不匹配（{command}），关闭后重新开启可更新"),
                 pal.up,
             ),
             AutostartStatus::Disabled => (false, "未启用".into(), pal.text_3),
@@ -331,7 +331,7 @@ fn build_settings_general_rows<V: 'static>(
         rows.push(
             ctx.track_row(
                 "开机自启动",
-                "启动项 注册表 当前用户 hkcu 登录 自动启动",
+                "启动项 注册表 当前用户 hkcu 登录 自动启动 启动时隐藏至托盘 后台启动",
                 set_row_shell(pal, false),
             )
             .id("pref-autostart-row")
@@ -372,17 +372,19 @@ fn build_settings_general_rows<V: 'static>(
             .into_any_element(),
         );
     }
-    rows.push(settings_switch_row(
-        ctx,
-        "pref-starthidden",
-        "启动时隐藏至托盘",
-        "启动最小化 后台启动",
-        None,
-        vm.prefs.start_hidden,
-        false,
-        |vm, v| vm.prefs.start_hidden = v,
-        cx,
-    ));
+    if vm.view.autostart_status.is_enabled_for_current() {
+        rows.push(settings_switch_row(
+            ctx,
+            "pref-starthidden",
+            "自启动时隐藏至托盘",
+            "启动最小化 后台启动 登录",
+            None,
+            vm.prefs.autostart_hidden,
+            true,
+            |vm, v| vm.prefs.autostart_hidden = v,
+            cx,
+        ));
+    }
     rows.push(settings_switch_row(
         ctx,
         "pref-closetray",
@@ -2822,7 +2824,7 @@ fn build_settings_reset_row<V: 'static>(
                             this,
                             Box::new(|vm| {
                                 let def = crate::state::Preferences::default();
-                                vm.prefs.start_hidden = def.start_hidden;
+                                vm.prefs.autostart_hidden = def.autostart_hidden;
                                 vm.prefs.minimize_to_tray = def.minimize_to_tray;
                                 vm.prefs.close_to_tray = def.close_to_tray;
                                 vm.prefs.tray_low_memory_mode = def.tray_low_memory_mode;

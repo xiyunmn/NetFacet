@@ -3,7 +3,7 @@
 //! Strict safety rules:
 //! - NEVER writes to the registry on startup or because of a default preference.
 //! - On startup, reads the ACTUAL registry state and exposes it honestly to the UI.
-//! - Writes/deletes ONLY on explicit user toggle in Settings.
+//! - Writes/deletes only on explicit requests from Settings or the installer.
 //! - Uses an injectable `AutostartBackend` trait so unit/UI tests stay completely isolated and
 //!   never touch the user's real Windows startup registry keys.
 
@@ -14,6 +14,7 @@ use std::{
 
 pub const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 pub const RUN_VALUE_NAME: &str = "NetFacet";
+pub const AUTOSTART_ARG: &str = "--autostart";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AutostartStatus {
@@ -40,7 +41,7 @@ impl AutostartStatus {
         match self {
             Self::Enabled { .. } => "已为当前用户启用开机自启动（HKCU Run）".into(),
             Self::EnabledOtherPath { command } => {
-                format!("检测到旧路径启动项（{command}），切换开关可更新或移除")
+                format!("启动项路径或参数不匹配（{command}），关闭后重新开启可更新")
             }
             Self::Disabled => "未启用（当前用户的 HKCU Run 无 NetFacet 启动项）".into(),
             Self::Unavailable(err) => format!("无法读取系统启动项状态：{err}"),
@@ -71,16 +72,14 @@ pub trait AutostartBackend: Send + Sync {
 
 /// Formats the canonical per-user Run command for `exe_path`.
 pub fn format_run_command(exe_path: &Path) -> String {
-    format!("\"{}\"", exe_path.display())
+    format!("\"{}\" {AUTOSTART_ARG}", exe_path.display())
 }
 
 fn commands_match_exe(registered: &str, expected_exe: &Path) -> bool {
-    let trimmed = registered.trim();
-    let unquoted = trimmed
-        .strip_prefix('"')
-        .and_then(|rest| rest.split_once('"').map(|(p, _)| p))
-        .unwrap_or_else(|| trimmed.split_whitespace().next().unwrap_or(trimmed));
-    unquoted.eq_ignore_ascii_case(&expected_exe.to_string_lossy())
+    let Some((exe, arg)) = registered.trim().rsplit_once(' ') else {
+        return false;
+    };
+    arg == AUTOSTART_ARG && exe.eq_ignore_ascii_case(&format!("\"{}\"", expected_exe.display()))
 }
 
 #[derive(Clone)]
@@ -440,18 +439,23 @@ mod tests {
         assert_eq!(
             enabled,
             AutostartStatus::Enabled {
-                command: r#""C:\Program Files\NetFacet\netfacet-app.exe""#.into()
+                command: r#""C:\Program Files\NetFacet\netfacet-app.exe" --autostart"#.into()
             }
         );
 
         let disabled = ctrl.set_enabled(false).unwrap();
         assert_eq!(disabled, AutostartStatus::Disabled);
 
-        let other =
-            AutostartController::in_memory(Some(r#""D:\OldBuild\netfacet-app.exe""#.into()), exe);
-        assert!(matches!(
-            other.query_status(),
-            AutostartStatus::EnabledOtherPath { .. }
-        ));
+        for command in [
+            r#""D:\OldBuild\netfacet-app.exe" --autostart"#,
+            r#""C:\Program Files\NetFacet\netfacet-app.exe""#,
+            r#""C:\Program Files\NetFacet\netfacet-app.exe" --start-hidden"#,
+        ] {
+            let other = AutostartController::in_memory(Some(command.into()), exe.clone());
+            assert!(matches!(
+                other.query_status(),
+                AutostartStatus::EnabledOtherPath { .. }
+            ));
+        }
     }
 }
